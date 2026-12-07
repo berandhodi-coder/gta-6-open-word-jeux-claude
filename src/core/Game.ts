@@ -17,6 +17,7 @@ import {
 } from './ecs.ts';
 import { InputManager } from './InputManager.ts';
 import { PhysicsWorld } from './PhysicsWorld.ts';
+import { TrafficAIController } from '../ai/TrafficAIController.ts';
 
 /**
  * Top-level game coordinator owning the Babylon.js renderer, Rapier physics world,
@@ -42,6 +43,7 @@ export class Game {
   private thirdPersonCamera: ThirdPersonCamera | null = null;
   private hud: HudOverlay | null = null;
   private minimap: Minimap | null = null;
+  private trafficAIController: TrafficAIController | null = null;
 
   private readonly cars: Car[] = [];
   private activeCar: Car | null = null;
@@ -101,6 +103,16 @@ export class Game {
       this.input,
       { initialYaw: 0, initialPitch: -0.2 },
     );
+
+    this.trafficAIController = new TrafficAIController(
+      this.scene,
+      this.physics,
+      this.ecsWorld,
+      this.roadGraph,
+      this.basicScene.shadowGenerator,
+      this,
+    );
+    this.trafficAIController.start();
 
     this.player = new Player(
       this.scene,
@@ -249,6 +261,9 @@ export class Game {
       car.fixedUpdate(dt, this.input);
     }
 
+    // Advance traffic AI each fixed step using player position as avoidance input.
+    this.trafficAIController?.update(dt, this.player?.getPosition(new Vector3()) ?? new Vector3());
+
     this.worldTime?.update(dt);
     this.physics.step(dt);
     syncPhysicsToEcs(this.ecsWorld);
@@ -328,6 +343,20 @@ export class Game {
           timeOfDay: this.worldTime?.getTimeOfDay ?? 12,
         });
       }
+      this.trafficAIController?.updateHUD(this.hud?.getState() || {
+        stamina: this.player.stamina,
+        maxStamina: this.player.maxStamina,
+        isSprinting: this.player.isSprinting,
+        isGrounded: this.player.isGrounded,
+        isAiming: this.thirdPersonCamera.isAiming,
+        isPointerLocked: this.input.isPointerLocked,
+        canEnterVehicle: nearbyCar !== null,
+        isDriving: this.activeCar !== null,
+        carTelemetry: this.activeCar?.getTelemetry() ?? null,
+        fps: this.engine.getFps(),
+        loadedChunks: this.chunkManager?.getLoadedChunkCount() ?? 0,
+        timeOfDay: this.worldTime?.getTimeOfDay ?? 12,
+      });
     }
   }
 

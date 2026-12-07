@@ -87,7 +87,8 @@ export class ChunkManager {
 
     for (let x = centerChunkX - radius; x <= centerChunkX + radius; x++) {
       for (let z = centerChunkZ - radius; z <= centerChunkZ + radius; z++) {
-        if (x === 0 && z === 0) {
+        // Skip the player's current chunk — it should already be active/loaded
+        if (x === centerChunkX && z === centerChunkZ) {
           continue;
         }
 
@@ -217,15 +218,25 @@ export class ChunkManager {
       roadMaxX = Math.min(roadMaxX, -ChunkManager.ARENA_HALF_SIZE);
     }
 
+    let roadMinZ = worldZ - halfSize;
+    let roadMaxZ = worldZ + halfSize;
+    if (chunkZ === 1) {
+      roadMinZ = Math.max(roadMinZ, ChunkManager.ARENA_HALF_SIZE);
+    } else if (chunkZ === -1) {
+      roadMaxZ = Math.min(roadMaxZ, -ChunkManager.ARENA_HALF_SIZE);
+    }
+
     const actualRoadWidth = Math.max(10, roadMaxX - roadMinX);
+    const actualRoadDepth = Math.max(10, roadMaxZ - roadMinZ);
     const roadCenterX = (roadMinX + roadMaxX) * 0.5;
+    const roadCenterZ = (roadMinZ + roadMaxZ) * 0.5;
 
     const roadXMesh = MeshBuilder.CreateBox(
       `roadX_${chunkX}_${chunkZ}`,
       { width: actualRoadWidth, height: 0.15, depth: roadWidth },
       this.scene,
     );
-    roadXMesh.position.set(roadCenterX, 0.05, worldZ);
+    roadXMesh.position.set(roadCenterX, 0.05, roadCenterZ);
     roadXMesh.receiveShadows = true;
     roadXMesh.material = roadMat;
     meshes.push(roadXMesh);
@@ -235,7 +246,7 @@ export class ChunkManager {
       { width: Math.min(actualRoadWidth, 20), height: 0.17, depth: 0.35 },
       this.scene,
     );
-    marking.position.set(roadCenterX, 0.06, worldZ);
+    marking.position.set(roadCenterX, 0.06, roadCenterZ);
     marking.material = markingMat;
     meshes.push(marking);
 
@@ -248,7 +259,7 @@ export class ChunkManager {
       sidewalk.position.set(
         roadCenterX,
         0.08,
-        worldZ + sideZ * (roadWidth * 0.5 + sidewalkWidth * 0.5),
+        roadCenterZ + sideZ * (roadWidth * 0.5 + sidewalkWidth * 0.5),
       );
       sidewalk.receiveShadows = true;
       sidewalk.material = sidewalkMat;
@@ -256,14 +267,14 @@ export class ChunkManager {
     }
 
     const roadBody = this.physics.createStaticBox(
-      { x: actualRoadWidth * 0.5, y: 0.075, z: roadWidth * 0.5 },
-      { x: roadCenterX, y: -0.075, z: worldZ },
+      { x: actualRoadWidth * 0.5, y: 0.075, z: actualRoadDepth * 0.5 },
+      { x: roadCenterX, y: -0.075, z: roadCenterZ },
       { friction: 0.8, restitution: 0.1 },
     );
     bodies.push(roadBody);
 
     // Register with RoadGraph
-    this.roadGraph.addChunkRoads(chunkX, chunkZ, roadCenterX, worldZ);
+    this.roadGraph.addChunkRoads(chunkX, chunkZ, roadCenterX, roadCenterZ);
 
     if (district === DistrictType.Parks) {
       const parkGround = MeshBuilder.CreateBox(
@@ -306,7 +317,7 @@ export class ChunkManager {
         meshes.push(foliage);
       }
     } else {
-      const bConfigs = this.getBuildingConfigsForDistrict(district, chunkX);
+      const bConfigs = this.getBuildingConfigsForDistrict(district, chunkX, chunkZ);
 
       for (let i = 0; i < bConfigs.length; i++) {
         const cfg = bConfigs[i];
@@ -317,7 +328,12 @@ export class ChunkManager {
           bX = Math.min(bX, -ChunkManager.ARENA_HALF_SIZE - cfg.w * 0.5 - 2);
         }
 
-        const bZ = worldZ + cfg.zOffset;
+        let bZ = worldZ + cfg.zOffset;
+        if (chunkZ === 1) {
+          bZ = Math.max(bZ, ChunkManager.ARENA_HALF_SIZE + cfg.d * 0.5 + 2);
+        } else if (chunkZ === -1) {
+          bZ = Math.min(bZ, -ChunkManager.ARENA_HALF_SIZE - cfg.d * 0.5 - 2);
+        }
         const bY = cfg.h * 0.5;
 
         const bMesh = MeshBuilder.CreateBox(
@@ -350,26 +366,33 @@ export class ChunkManager {
   private getBuildingConfigsForDistrict(
     district: DistrictType,
     chunkX: number,
+    chunkZ: number,
   ): Array<{ xOffset: number; zOffset: number; w: number; h: number; d: number }> {
+    // Use chunkZ to vary building layout across chunks
+    const zVariation = chunkZ % 3;
     switch (district) {
       case DistrictType.Downtown:
         return [
-          { xOffset: chunkX > 0 ? 30 : -30, zOffset: 26, w: 18, h: 48, d: 18 },
-          { xOffset: chunkX > 0 ? 30 : -30, zOffset: -26, w: 20, h: 56, d: 20 },
+          { xOffset: chunkX > 0 ? 30 : -30, zOffset: 26 + zVariation * 2, w: 18, h: 48, d: 18 },
+          { xOffset: chunkX > 0 ? 30 : -30, zOffset: -26 + zVariation * 2, w: 20, h: 56, d: 20 },
         ];
       case DistrictType.Residential:
         return [
-          { xOffset: chunkX > 0 ? 28 : -28, zOffset: 24, w: 14, h: 8, d: 12 },
-          { xOffset: chunkX > 0 ? 28 : -28, zOffset: -24, w: 15, h: 10, d: 14 },
+          { xOffset: chunkX > 0 ? 28 : -28, zOffset: 24 + zVariation * 2, w: 14, h: 8, d: 12 },
+          { xOffset: chunkX > 0 ? 28 : -28, zOffset: -24 + zVariation * 2, w: 15, h: 10, d: 14 },
         ];
       case DistrictType.Industrial:
         return [
-          { xOffset: chunkX > 0 ? 32 : -32, zOffset: 25, w: 26, h: 14, d: 22 },
-          { xOffset: chunkX > 0 ? 32 : -32, zOffset: -25, w: 28, h: 16, d: 24 },
+          { xOffset: chunkX > 0 ? 32 : -32, zOffset: 25 + zVariation * 2, w: 26, h: 14, d: 22 },
+          { xOffset: chunkX > 0 ? 32 : -32, zOffset: -25 + zVariation * 2, w: 28, h: 16, d: 24 },
+        ];
+      case DistrictType.Parks:
+        return [
+          { xOffset: chunkX > 0 ? 30 : -30, zOffset: 25 + zVariation * 2, w: 16, h: 20, d: 16 },
         ];
       default:
         return [
-          { xOffset: chunkX > 0 ? 30 : -30, zOffset: 25, w: 16, h: 20, d: 16 },
+          { xOffset: chunkX > 0 ? 30 : -30, zOffset: 25 + zVariation * 2, w: 16, h: 20, d: 16 },
         ];
     }
   }

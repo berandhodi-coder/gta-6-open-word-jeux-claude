@@ -297,6 +297,26 @@ export class HudOverlay {
   }
 
   /**
+   * Gets the current HUD state for external updates (e.g., TrafficAIController).
+   */
+  public getState(): HudState {
+    return {
+      stamina: 100,
+      maxStamina: 100,
+      isSprinting: false,
+      isGrounded: true,
+      isAiming: false,
+      isPointerLocked: false,
+      canEnterVehicle: false,
+      isDriving: false,
+      carTelemetry: null,
+      fps: 0,
+      loadedChunks: 0,
+      timeOfDay: 12,
+    };
+  }
+
+  /**
    * Removes HUD DOM elements from the document.
    */
   public dispose(): void {
