@@ -1,9 +1,13 @@
 import { Color3, Engine, Scene, Vector3 } from '@babylonjs/core';
+import { RoadGraph } from '../data/RoadGraph.ts';
 import { Player } from '../player/Player.ts';
 import { ThirdPersonCamera } from '../player/ThirdPersonCamera.ts';
 import { HudOverlay } from '../ui/HudOverlay.ts';
+import { Minimap } from '../ui/Minimap.ts';
 import { Car } from '../vehicles/Car.ts';
 import { createBasicScene, type BasicSceneHandle } from '../world/BasicScene.ts';
+import { ChunkManager } from '../world/ChunkManager.ts';
+import { WorldTime } from '../world/WorldTime.ts';
 import {
   capturePreviousTransforms,
   createGameWorld,
@@ -17,7 +21,7 @@ import { PhysicsWorld } from './PhysicsWorld.ts';
 /**
  * Top-level game coordinator owning the Babylon.js renderer, Rapier physics world,
  * bitECS entity world, input manager, player controller, drivable vehicles,
- * third-person camera, and fixed-timestep simulation loop.
+ * third-person camera, road graph, world time day/night cycle, minimap, and fixed-timestep simulation loop.
  */
 export class Game {
   public static readonly FIXED_TIMESTEP = 1 / 60;
@@ -31,9 +35,13 @@ export class Game {
   public readonly ecsWorld: GameWorld;
 
   private basicScene: BasicSceneHandle | null = null;
+  private chunkManager: ChunkManager | null = null;
+  private roadGraph: RoadGraph | null = null;
+  private worldTime: WorldTime | null = null;
   private player: Player | null = null;
   private thirdPersonCamera: ThirdPersonCamera | null = null;
   private hud: HudOverlay | null = null;
+  private minimap: Minimap | null = null;
 
   private readonly cars: Car[] = [];
   private activeCar: Car | null = null;
@@ -62,7 +70,7 @@ export class Game {
 
   /**
    * Initializes async subsystems (Rapier WASM), constructs the scene, player,
-   * vehicles, third-person camera, and HUD, and starts the render/simulation loop.
+   * vehicles, third-person camera, road graph, world time, HUD, minimap, and starts the render/simulation loop.
    */
   public async start(): Promise<void> {
     if (this.running || this.disposed) {
@@ -72,7 +80,19 @@ export class Game {
     await this.physics.init();
 
     this.input.attach(this.canvas);
+    this.roadGraph = new RoadGraph();
     this.basicScene = createBasicScene(this.scene, this.physics, this.ecsWorld);
+    this.worldTime = new WorldTime(
+      this.scene,
+      this.basicScene.sunLight,
+      this.basicScene.hemiLight,
+    );
+    this.chunkManager = new ChunkManager(
+      this.scene,
+      this.physics,
+      this.basicScene.shadowGenerator,
+      this.roadGraph,
+    );
 
     this.thirdPersonCamera = new ThirdPersonCamera(
       this.scene,
@@ -120,6 +140,17 @@ export class Game {
     );
 
     this.hud = new HudOverlay();
+    this.minimap = new Minimap(
+      this.roadGraph,
+      () => this.thirdPersonCamera?.getYaw() ?? 0,
+      () =>
+        this.activeCar
+          ? this.activeCar.getPosition()
+          : this.player
+            ? this.player.getPosition()
+            : new Vector3(),
+      () => this.cars,
+    );
 
     window.addEventListener('resize', this.handleResize);
 
@@ -142,6 +173,9 @@ export class Game {
     this.engine.stopRenderLoop(this.tick);
     window.removeEventListener('resize', this.handleResize);
 
+    this.minimap?.dispose();
+    this.minimap = null;
+
     this.hud?.dispose();
     this.hud = null;
 
@@ -156,6 +190,12 @@ export class Game {
 
     this.player?.dispose();
     this.player = null;
+
+    this.chunkManager?.dispose();
+    this.chunkManager = null;
+
+    this.roadGraph?.dispose();
+    this.roadGraph = null;
 
     this.input.detach();
     this.scene.dispose();
@@ -209,6 +249,7 @@ export class Game {
       car.fixedUpdate(dt, this.input);
     }
 
+    this.worldTime?.update(dt);
     this.physics.step(dt);
     syncPhysicsToEcs(this.ecsWorld);
     this.player?.syncAfterPhysics();
@@ -238,9 +279,12 @@ export class Game {
       car.updateVisuals();
     }
 
+    this.minimap?.update();
+
     if (this.player && this.thirdPersonCamera) {
       if (this.activeCar) {
         const carPos = this.activeCar.getInterpolatedPosition(alpha);
+        this.chunkManager?.update(carPos, dt);
         this.activeCar.getForwardXZ(this.scratchCarForward);
         const telemetry = this.activeCar.getTelemetry();
         this.thirdPersonCamera.update(
@@ -260,9 +304,13 @@ export class Game {
           canEnterVehicle: false,
           isDriving: true,
           carTelemetry: telemetry,
+          fps: this.engine.getFps(),
+          loadedChunks: this.chunkManager?.getLoadedChunkCount() ?? 0,
+          timeOfDay: this.worldTime?.getTimeOfDay ?? 12,
         });
       } else {
         const playerPos = this.player.getInterpolatedPosition(alpha);
+        this.chunkManager?.update(playerPos, dt);
         this.thirdPersonCamera.update(dt, playerPos);
 
         this.hud?.update({
@@ -275,6 +323,9 @@ export class Game {
           canEnterVehicle: nearbyCar !== null,
           isDriving: false,
           carTelemetry: null,
+          fps: this.engine.getFps(),
+          loadedChunks: this.chunkManager?.getLoadedChunkCount() ?? 0,
+          timeOfDay: this.worldTime?.getTimeOfDay ?? 12,
         });
       }
     }

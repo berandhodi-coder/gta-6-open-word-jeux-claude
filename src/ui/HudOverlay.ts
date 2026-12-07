@@ -1,7 +1,7 @@
 import type { CarTelemetry } from '../vehicles/Car.ts';
 
 /**
- * Snapshot of player, camera, and vehicle state rendered by the HUD.
+ * Snapshot of player, camera, vehicle, and world state rendered by the HUD.
  */
 export interface HudState {
   stamina: number;
@@ -13,16 +13,24 @@ export interface HudState {
   canEnterVehicle: boolean;
   isDriving: boolean;
   carTelemetry: CarTelemetry | null;
+  fps: number;
+  loadedChunks: number;
+  timeOfDay: number;
 }
 
 /**
  * Lightweight DOM HUD overlay displaying stamina, pointer-lock status,
- * aim reticle, vehicle entry prompt, and speedometer.
+ * aim reticle, vehicle entry prompt, speedometer, FPS, loaded chunks, and in-game time.
  */
 export class HudOverlay {
   private readonly root: HTMLDivElement;
   private readonly pointerHint: HTMLDivElement;
   private readonly controlsLine: HTMLDivElement;
+
+  private readonly statsPanel: HTMLDivElement;
+  private readonly fpsLabel: HTMLSpanElement;
+  private readonly chunksLabel: HTMLSpanElement;
+  private readonly timeLabel: HTMLSpanElement;
 
   private readonly staminaContainer: HTMLDivElement;
   private readonly staminaFill: HTMLDivElement;
@@ -72,12 +80,36 @@ export class HudOverlay {
     infoPanel.appendChild(this.pointerHint);
     infoPanel.appendChild(this.controlsLine);
 
+    // Top-right stats panel (FPS, Chunks, Time)
+    this.statsPanel = document.createElement('div');
+    this.statsPanel.style.position = 'absolute';
+    this.statsPanel.style.top = '16px';
+    this.statsPanel.style.right = '16px';
+    this.statsPanel.style.display = 'flex';
+    this.statsPanel.style.gap = '10px';
+    this.statsPanel.style.padding = '8px 14px';
+    this.statsPanel.style.borderRadius = '8px';
+    this.statsPanel.style.background = 'rgba(12, 16, 23, 0.75)';
+    this.statsPanel.style.backdropFilter = 'blur(6px)';
+    this.statsPanel.style.border = '1px solid rgba(255, 255, 255, 0.12)';
+    this.statsPanel.style.fontSize = '12px';
+    this.statsPanel.style.fontWeight = '600';
+    this.statsPanel.style.letterSpacing = '0.04em';
+
+    this.fpsLabel = document.createElement('span');
+    this.chunksLabel = document.createElement('span');
+    this.timeLabel = document.createElement('span');
+
+    this.statsPanel.appendChild(this.fpsLabel);
+    this.statsPanel.appendChild(this.chunksLabel);
+    this.statsPanel.appendChild(this.timeLabel);
+
     // Bottom-left stamina bar (shown on foot)
     this.staminaContainer = document.createElement('div');
     this.staminaContainer.style.position = 'absolute';
-    this.staminaContainer.style.bottom = '20px';
-    this.staminaContainer.style.left = '16px';
-    this.staminaContainer.style.width = '220px';
+    this.staminaContainer.style.bottom = '210px';
+    this.staminaContainer.style.left = '20px';
+    this.staminaContainer.style.width = '200px';
     this.staminaContainer.style.padding = '8px 12px';
     this.staminaContainer.style.borderRadius = '8px';
     this.staminaContainer.style.background = 'rgba(12, 16, 23, 0.72)';
@@ -195,6 +227,7 @@ export class HudOverlay {
     this.crosshair.style.transition = 'opacity 100ms ease';
 
     this.root.appendChild(infoPanel);
+    this.root.appendChild(this.statsPanel);
     this.root.appendChild(this.staminaContainer);
     this.root.appendChild(this.speedoContainer);
     this.root.appendChild(this.interactPrompt);
@@ -203,13 +236,20 @@ export class HudOverlay {
   }
 
   /**
-   * Updates HUD elements from current player/camera/vehicle state.
+   * Updates HUD elements from current player/camera/vehicle/world state.
    */
   public update(state: HudState): void {
     this.pointerHint.textContent = state.isPointerLocked
       ? 'Mouse locked · Move mouse to orbit (ESC to unlock)'
       : 'Click viewport to lock mouse (ESC to unlock)';
     this.pointerHint.style.color = state.isPointerLocked ? '#86efac' : '#ffd166';
+
+    // Update stats panel
+    this.fpsLabel.textContent = `${Math.round(state.fps)} FPS`;
+    this.chunksLabel.textContent = `Chunks: ${state.loadedChunks}`;
+    const hours = Math.floor(state.timeOfDay);
+    const minutes = Math.floor((state.timeOfDay - hours) * 60);
+    this.timeLabel.textContent = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 
     if (state.isDriving && state.carTelemetry) {
       this.controlsLine.textContent =

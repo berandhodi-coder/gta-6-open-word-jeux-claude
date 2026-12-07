@@ -26,6 +26,8 @@ import type { PhysicsWorld, QuatLike, Vec3Like } from '../core/PhysicsWorld.ts';
 export interface BasicSceneHandle {
   testCubeEntity: EntityId;
   shadowGenerator: ShadowGenerator;
+  sunLight: DirectionalLight;
+  hemiLight: HemisphericLight;
   resetTestCube: () => void;
 }
 
@@ -558,6 +560,8 @@ export function createBasicScene(
   return {
     testCubeEntity,
     shadowGenerator,
+    sunLight,
+    hemiLight,
     resetTestCube,
   };
 }

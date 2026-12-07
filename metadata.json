@@ -1,0 +1,6 @@
+{
+  "name": "Open-World Foundation",
+  "description": "An open-world 3D game foundation built with Babylon.js, Rapier physics, and bitECS.",
+  "requestPermissions": [],
+  "capabilities": []
+}
