@@ -1,0 +1,20 @@
+{
+  "name": "mayen-gted-1",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@babylonjs/core": "^9.38.1",
+    "@dimforge/rapier3d-compat": "^0.21.0",
+    "bitecs": "^0.4.0"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

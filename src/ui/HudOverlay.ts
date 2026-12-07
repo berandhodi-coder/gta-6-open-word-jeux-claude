@@ -1,0 +1,265 @@
+import type { CarTelemetry } from '../vehicles/Car.ts';
+
+/**
+ * Snapshot of player, camera, and vehicle state rendered by the HUD.
+ */
+export interface HudState {
+  stamina: number;
+  maxStamina: number;
+  isSprinting: boolean;
+  isGrounded: boolean;
+  isAiming: boolean;
+  isPointerLocked: boolean;
+  canEnterVehicle: boolean;
+  isDriving: boolean;
+  carTelemetry: CarTelemetry | null;
+}
+
+/**
+ * Lightweight DOM HUD overlay displaying stamina, pointer-lock status,
+ * aim reticle, vehicle entry prompt, and speedometer.
+ */
+export class HudOverlay {
+  private readonly root: HTMLDivElement;
+  private readonly pointerHint: HTMLDivElement;
+  private readonly controlsLine: HTMLDivElement;
+
+  private readonly staminaContainer: HTMLDivElement;
+  private readonly staminaFill: HTMLDivElement;
+  private readonly staminaLabel: HTMLSpanElement;
+
+  private readonly interactPrompt: HTMLDivElement;
+  private readonly crosshair: HTMLDivElement;
+
+  private readonly speedoContainer: HTMLDivElement;
+  private readonly speedValue: HTMLSpanElement;
+  private readonly speedBadge: HTMLSpanElement;
+
+  constructor() {
+    this.root = document.createElement('div');
+    this.root.style.position = 'fixed';
+    this.root.style.inset = '0';
+    this.root.style.pointerEvents = 'none';
+    this.root.style.fontFamily =
+      'system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+    this.root.style.color = '#f4f7fb';
+    this.root.style.userSelect = 'none';
+
+    // Top-left controls & pointer-lock banner
+    const infoPanel = document.createElement('div');
+    infoPanel.style.position = 'absolute';
+    infoPanel.style.top = '16px';
+    infoPanel.style.left = '16px';
+    infoPanel.style.padding = '10px 14px';
+    infoPanel.style.borderRadius = '8px';
+    infoPanel.style.background = 'rgba(12, 16, 23, 0.72)';
+    infoPanel.style.backdropFilter = 'blur(6px)';
+    infoPanel.style.border = '1px solid rgba(255, 255, 255, 0.12)';
+    infoPanel.style.fontSize = '13px';
+    infoPanel.style.lineHeight = '1.45';
+
+    this.pointerHint = document.createElement('div');
+    this.pointerHint.style.fontWeight = '600';
+    this.pointerHint.style.marginBottom = '4px';
+    this.pointerHint.style.color = '#ffd166';
+    this.pointerHint.textContent = 'Click viewport to lock mouse (ESC to unlock)';
+
+    this.controlsLine = document.createElement('div');
+    this.controlsLine.style.color = 'rgba(244, 247, 251, 0.86)';
+    this.controlsLine.textContent =
+      'WASD Move · Shift Sprint · Space Jump · RMB Aim · F Enter Car · R Reset Cube';
+
+    infoPanel.appendChild(this.pointerHint);
+    infoPanel.appendChild(this.controlsLine);
+
+    // Bottom-left stamina bar (shown on foot)
+    this.staminaContainer = document.createElement('div');
+    this.staminaContainer.style.position = 'absolute';
+    this.staminaContainer.style.bottom = '20px';
+    this.staminaContainer.style.left = '16px';
+    this.staminaContainer.style.width = '220px';
+    this.staminaContainer.style.padding = '8px 12px';
+    this.staminaContainer.style.borderRadius = '8px';
+    this.staminaContainer.style.background = 'rgba(12, 16, 23, 0.72)';
+    this.staminaContainer.style.backdropFilter = 'blur(6px)';
+    this.staminaContainer.style.border = '1px solid rgba(255, 255, 255, 0.12)';
+
+    const staminaHeader = document.createElement('div');
+    staminaHeader.style.display = 'flex';
+    staminaHeader.style.justifyContent = 'space-between';
+    staminaHeader.style.fontSize = '12px';
+    staminaHeader.style.marginBottom = '6px';
+
+    const title = document.createElement('span');
+    title.textContent = 'STAMINA';
+    title.style.letterSpacing = '0.06em';
+    title.style.fontWeight = '600';
+
+    this.staminaLabel = document.createElement('span');
+    this.staminaLabel.textContent = '100%';
+
+    staminaHeader.appendChild(title);
+    staminaHeader.appendChild(this.staminaLabel);
+
+    const track = document.createElement('div');
+    track.style.width = '100%';
+    track.style.height = '8px';
+    track.style.borderRadius = '999px';
+    track.style.background = 'rgba(255, 255, 255, 0.14)';
+    track.style.overflow = 'hidden';
+
+    this.staminaFill = document.createElement('div');
+    this.staminaFill.style.width = '100%';
+    this.staminaFill.style.height = '100%';
+    this.staminaFill.style.background = '#38bdf8';
+    this.staminaFill.style.transition = 'background-color 120ms ease';
+
+    track.appendChild(this.staminaFill);
+    this.staminaContainer.appendChild(staminaHeader);
+    this.staminaContainer.appendChild(track);
+
+    // Bottom-right speedometer (shown while driving)
+    this.speedoContainer = document.createElement('div');
+    this.speedoContainer.style.position = 'absolute';
+    this.speedoContainer.style.bottom = '20px';
+    this.speedoContainer.style.right = '20px';
+    this.speedoContainer.style.minWidth = '160px';
+    this.speedoContainer.style.padding = '10px 16px';
+    this.speedoContainer.style.borderRadius = '10px';
+    this.speedoContainer.style.background = 'rgba(12, 16, 23, 0.78)';
+    this.speedoContainer.style.backdropFilter = 'blur(6px)';
+    this.speedoContainer.style.border = '1px solid rgba(255, 255, 255, 0.14)';
+    this.speedoContainer.style.display = 'none';
+    this.speedoContainer.style.alignItems = 'baseline';
+    this.speedoContainer.style.justifyContent = 'space-between';
+    this.speedoContainer.style.gap = '12px';
+
+    const speedNumWrap = document.createElement('div');
+    this.speedValue = document.createElement('span');
+    this.speedValue.style.fontSize = '32px';
+    this.speedValue.style.fontWeight = '700';
+    this.speedValue.style.fontVariantNumeric = 'tabular-nums';
+    this.speedValue.textContent = '0';
+
+    const speedUnit = document.createElement('span');
+    speedUnit.style.fontSize = '12px';
+    speedUnit.style.marginLeft = '4px';
+    speedUnit.style.color = 'rgba(244, 247, 251, 0.7)';
+    speedUnit.textContent = 'KM/H';
+
+    speedNumWrap.appendChild(this.speedValue);
+    speedNumWrap.appendChild(speedUnit);
+
+    this.speedBadge = document.createElement('span');
+    this.speedBadge.style.fontSize = '11px';
+    this.speedBadge.style.fontWeight = '700';
+    this.speedBadge.style.letterSpacing = '0.08em';
+    this.speedBadge.style.padding = '3px 7px';
+    this.speedBadge.style.borderRadius = '4px';
+    this.speedBadge.style.background = 'rgba(56, 189, 248, 0.2)';
+    this.speedBadge.style.color = '#7dd3fc';
+    this.speedBadge.textContent = 'DRIVE';
+
+    this.speedoContainer.appendChild(speedNumWrap);
+    this.speedoContainer.appendChild(this.speedBadge);
+
+    // Lower-center interaction prompt ("Press F to drive")
+    this.interactPrompt = document.createElement('div');
+    this.interactPrompt.style.position = 'absolute';
+    this.interactPrompt.style.bottom = '96px';
+    this.interactPrompt.style.left = '50%';
+    this.interactPrompt.style.transform = 'translateX(-50%)';
+    this.interactPrompt.style.padding = '8px 16px';
+    this.interactPrompt.style.borderRadius = '999px';
+    this.interactPrompt.style.background = 'rgba(12, 16, 23, 0.84)';
+    this.interactPrompt.style.backdropFilter = 'blur(6px)';
+    this.interactPrompt.style.border = '1px solid rgba(255, 209, 102, 0.45)';
+    this.interactPrompt.style.fontSize = '14px';
+    this.interactPrompt.style.fontWeight = '600';
+    this.interactPrompt.style.color = '#ffd166';
+    this.interactPrompt.style.display = 'none';
+    this.interactPrompt.textContent = 'Press F to drive';
+
+    // Center screen aim reticle (visible while holding Right Mouse Button on foot)
+    this.crosshair = document.createElement('div');
+    this.crosshair.style.position = 'absolute';
+    this.crosshair.style.top = '50%';
+    this.crosshair.style.left = '50%';
+    this.crosshair.style.width = '8px';
+    this.crosshair.style.height = '8px';
+    this.crosshair.style.transform = 'translate(-50%, -50%)';
+    this.crosshair.style.borderRadius = '50%';
+    this.crosshair.style.background = 'rgba(255, 255, 255, 0.92)';
+    this.crosshair.style.boxShadow = '0 0 0 2px rgba(0, 0, 0, 0.45)';
+    this.crosshair.style.opacity = '0';
+    this.crosshair.style.transition = 'opacity 100ms ease';
+
+    this.root.appendChild(infoPanel);
+    this.root.appendChild(this.staminaContainer);
+    this.root.appendChild(this.speedoContainer);
+    this.root.appendChild(this.interactPrompt);
+    this.root.appendChild(this.crosshair);
+    document.body.appendChild(this.root);
+  }
+
+  /**
+   * Updates HUD elements from current player/camera/vehicle state.
+   */
+  public update(state: HudState): void {
+    this.pointerHint.textContent = state.isPointerLocked
+      ? 'Mouse locked · Move mouse to orbit (ESC to unlock)'
+      : 'Click viewport to lock mouse (ESC to unlock)';
+    this.pointerHint.style.color = state.isPointerLocked ? '#86efac' : '#ffd166';
+
+    if (state.isDriving && state.carTelemetry) {
+      this.controlsLine.textContent =
+        'W/S Accelerate & Brake/Reverse · A/D Steer · Space Handbrake/Drift · F Exit Car · R Reset Cube';
+      this.staminaContainer.style.display = 'none';
+      this.interactPrompt.style.display = 'none';
+      this.crosshair.style.opacity = '0';
+
+      this.speedoContainer.style.display = 'flex';
+      this.speedValue.textContent = String(state.carTelemetry.speedKmh);
+
+      if (state.carTelemetry.isDrifting) {
+        this.speedBadge.textContent = 'DRIFT';
+        this.speedBadge.style.background = 'rgba(249, 115, 22, 0.25)';
+        this.speedBadge.style.color = '#fdba74';
+      } else if (state.carTelemetry.isBraking) {
+        this.speedBadge.textContent = 'BRAKE';
+        this.speedBadge.style.background = 'rgba(239, 68, 68, 0.25)';
+        this.speedBadge.style.color = '#fca5a5';
+      } else if (state.carTelemetry.isReversing) {
+        this.speedBadge.textContent = 'REV';
+        this.speedBadge.style.background = 'rgba(234, 179, 8, 0.25)';
+        this.speedBadge.style.color = '#fde047';
+      } else {
+        this.speedBadge.textContent = 'DRIVE';
+        this.speedBadge.style.background = 'rgba(56, 189, 248, 0.2)';
+        this.speedBadge.style.color = '#7dd3fc';
+      }
+      return;
+    }
+
+    this.controlsLine.textContent =
+      'WASD Move · Shift Sprint · Space Jump · RMB Aim · F Enter Car · R Reset Cube';
+    this.speedoContainer.style.display = 'none';
+    this.staminaContainer.style.display = 'block';
+
+    const pct = Math.max(0, Math.min(100, (state.stamina / state.maxStamina) * 100));
+    this.staminaFill.style.width = `${pct.toFixed(1)}%`;
+    this.staminaFill.style.background =
+      pct < 20 ? '#f97316' : state.isSprinting ? '#60a5fa' : '#38bdf8';
+    this.staminaLabel.textContent = `${Math.round(pct)}% · ${state.isGrounded ? 'GROUND' : 'AIR'}`;
+
+    this.interactPrompt.style.display = state.canEnterVehicle ? 'block' : 'none';
+    this.crosshair.style.opacity = state.isAiming ? '1' : '0';
+  }
+
+  /**
+   * Removes HUD DOM elements from the document.
+   */
+  public dispose(): void {
+    this.root.remove();
+  }
+}
