@@ -21,11 +21,11 @@ export interface TrafficHudState extends HudState {
 export class TrafficAIController {
   private aiSystem: TrafficAI | null = null;
   private readonly config: TrafficAIConfig = {
-    maxVehicles: 20,
-    spawnInterval: 3000,
-    updateInterval: 150,
-    maxSpeed: 15,
-    pedestrianDensity: 0.12,
+    maxVehicles: 12,
+    spawnInterval: 1200,
+    updateInterval: 100,
+    maxSpeed: 14,
+    pedestrianDensity: 0.25,
   };
 
   constructor(

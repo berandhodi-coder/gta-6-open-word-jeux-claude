@@ -75,7 +75,6 @@ export class ChunkManager {
 
     this.updateActiveGrid(chunkX, chunkZ, position);
   }
-
   private updateActiveGrid(
     centerChunkX: number,
     centerChunkZ: number,
@@ -85,13 +84,16 @@ export class ChunkManager {
     const neededKeys = new Set<string>();
     const pendingCoords: Array<{ coord: ChunkCoord; distSq: number }> = [];
 
+    // Load the player's own chunk immediately so the road under the player is
+    // registered before AI spawning probes the graph.
+    const centerKey = `${centerChunkX},${centerChunkZ}`;
+    if (!this.loadedChunks.has(centerKey) && !this.queuedKeys.has(centerKey)) {
+      this.queuedKeys.add(centerKey);
+      this.loadingQueue.unshift({ x: centerChunkX, z: centerChunkZ });
+    }
+
     for (let x = centerChunkX - radius; x <= centerChunkX + radius; x++) {
       for (let z = centerChunkZ - radius; z <= centerChunkZ + radius; z++) {
-        // Skip the player's current chunk — it should already be active/loaded
-        if (x === centerChunkX && z === centerChunkZ) {
-          continue;
-        }
-
         const key = `${x},${z}`;
         neededKeys.add(key);
 
@@ -210,26 +212,12 @@ export class ChunkManager {
     const roadWidth = 14;
     const sidewalkWidth = 2.5;
 
-    let roadMinX = worldX - halfSize;
-    let roadMaxX = worldX + halfSize;
-    if (chunkX === 1) {
-      roadMinX = Math.max(roadMinX, ChunkManager.ARENA_HALF_SIZE);
-    } else if (chunkX === -1) {
-      roadMaxX = Math.min(roadMaxX, -ChunkManager.ARENA_HALF_SIZE);
-    }
-
-    let roadMinZ = worldZ - halfSize;
-    let roadMaxZ = worldZ + halfSize;
-    if (chunkZ === 1) {
-      roadMinZ = Math.max(roadMinZ, ChunkManager.ARENA_HALF_SIZE);
-    } else if (chunkZ === -1) {
-      roadMaxZ = Math.min(roadMaxZ, -ChunkManager.ARENA_HALF_SIZE);
-    }
-
-    const actualRoadWidth = Math.max(10, roadMaxX - roadMinX);
-    const actualRoadDepth = Math.max(10, roadMaxZ - roadMinZ);
-    const roadCenterX = (roadMinX + roadMaxX) * 0.5;
-    const roadCenterZ = (roadMinZ + roadMaxZ) * 0.5;
+    // The arena spans exactly 1.6 chunks, so adjacent chunk roads stay connected
+    // without clamping them into the arena bounds.
+    const actualRoadWidth = 2 * halfSize;
+    const actualRoadDepth = roadWidth;
+    const roadCenterX = worldX;
+    const roadCenterZ = worldZ;
 
     const roadXMesh = MeshBuilder.CreateBox(
       `roadX_${chunkX}_${chunkZ}`,
@@ -240,6 +228,18 @@ export class ChunkManager {
     roadXMesh.receiveShadows = true;
     roadXMesh.material = roadMat;
     meshes.push(roadXMesh);
+
+    // North-south road through the chunk so the visible road network matches the
+    // road graph, which connects chunks in all four directions.
+    const roadZMesh = MeshBuilder.CreateBox(
+      `roadZ_${chunkX}_${chunkZ}`,
+      { width: roadWidth, height: 0.16, depth: actualRoadWidth },
+      this.scene,
+    );
+    roadZMesh.position.set(roadCenterX, 0.055, roadCenterZ);
+    roadZMesh.receiveShadows = true;
+    roadZMesh.material = roadMat;
+    meshes.push(roadZMesh);
 
     const marking = MeshBuilder.CreateBox(
       `marking_${chunkX}_${chunkZ}`,

@@ -145,22 +145,30 @@ export class TrafficAI {
   private spawnVehicleNearPlayer(playerPosition: Vector3): void {
     // Probe a ring of points around the player so repeated spawns land on
     // different intersections instead of always the same nearest node.
-    const probeAngle = Math.random() * Math.PI * 2;
-    const probeDist = 40 + Math.random() * 40;
-    this.scratchPos.set(
-      playerPosition.x + Math.cos(probeAngle) * probeDist,
-      0,
-      playerPosition.z + Math.sin(probeAngle) * probeDist,
-    );
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const probeAngle = Math.random() * Math.PI * 2;
+      const probeDist = 30 + Math.random() * 60;
+      this.scratchPos.set(
+        playerPosition.x + Math.cos(probeAngle) * probeDist,
+        0,
+        playerPosition.z + Math.sin(probeAngle) * probeDist,
+      );
 
+      if (this.trySpawnVehicleAtProbe()) {
+        return;
+      }
+    }
+  }
+
+  private trySpawnVehicleAtProbe(): boolean {
     const node = this.roadGraph.getNearestIntersection(this.scratchPos, 60);
     if (!node) {
-      return;
+      return false;
     }
 
     const edges = this.roadGraph.getConnectedEdges(node.id);
     if (edges.length === 0) {
-      return;
+      return false;
     }
 
     const edge = edges[Math.floor(Math.random() * edges.length)];
@@ -168,7 +176,7 @@ export class TrafficAI {
     const fromNode = this.roadGraph.getNode(startsAtFrom ? edge.fromId : edge.toId);
     const toNode = this.roadGraph.getNode(startsAtFrom ? edge.toId : edge.fromId);
     if (!fromNode || !toNode) {
-      return;
+      return false;
     }
 
     const startRotation = this.edgeHeading(fromNode, toNode);
@@ -190,6 +198,8 @@ export class TrafficAI {
       edgeProgress: 0,
       speed: 4 + Math.random() * (this.config.maxSpeed - 4),
     });
+
+    return true;
   }
 
   private spawnPedestrianNearPlayer(playerPosition: Vector3): void {
@@ -326,7 +336,8 @@ export class TrafficAI {
     const edges = this.roadGraph.getConnectedEdges(arrivalNode.id);
     // Prefer an edge that continues through the intersection (avoid immediate U-turn).
     const candidates = edges.filter((e) => e.id !== state.edgeId);
-    const nextEdge = (candidates.length > 0 ? candidates : edges)[0];
+    const pool = candidates.length > 0 ? candidates : edges;
+    const nextEdge = pool[Math.floor(Math.random() * pool.length)];
     if (!nextEdge) {
       state.edgeProgress = 1;
       return;
