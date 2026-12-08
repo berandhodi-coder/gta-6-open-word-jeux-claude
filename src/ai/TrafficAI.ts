@@ -145,6 +145,7 @@ export class TrafficAI {
   private spawnVehicleNearPlayer(playerPosition: Vector3): void {
     // Probe a ring of points around the player so repeated spawns land on
     // different intersections instead of always the same nearest node.
+    console.log(`[TrafficAI] Spawn check: ${this.vehicles.size}/${this.config.maxVehicles} vehicles active`);
     for (let attempt = 0; attempt < 4; attempt++) {
       const probeAngle = Math.random() * Math.PI * 2;
       const probeDist = 30 + Math.random() * 60;
@@ -163,6 +164,7 @@ export class TrafficAI {
   private trySpawnVehicleAtProbe(): boolean {
     const node = this.roadGraph.getNearestIntersection(this.scratchPos, 60);
     if (!node) {
+      console.log(`[TrafficAI] No road node found near probe ${this.scratchPos.x.toFixed(1)}, ${this.scratchPos.z.toFixed(1)}`);
       return false;
     }
 

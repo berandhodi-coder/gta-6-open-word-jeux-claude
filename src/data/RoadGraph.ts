@@ -86,6 +86,8 @@ export class RoadGraph {
 
     this.chunkNodes.set(chunkKey, nodeIds);
     this.chunkEdges.set(chunkKey, edgeIds);
+
+    console.log(`[Diagnostic] RoadGraph: Added chunk ${chunkKey}. Graph now has ${this.nodes.size} nodes, ${this.edges.size} edges`);
   }
 
   /**
