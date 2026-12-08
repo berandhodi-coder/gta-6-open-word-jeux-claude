@@ -131,6 +131,14 @@ export class RoadGraph {
   }
 
   /**
+   * Returns a road node by its id, or null if the node is not in the graph.
+   * Needed so traffic AI can resolve edge endpoints without exposing internal maps.
+   */
+  public getNode(nodeId: string): RoadNode | null {
+    return this.nodes.get(nodeId) ?? null;
+  }
+
+  /**
    * Returns all edges connected to a specific intersection node.
    */
   public getConnectedEdges(nodeId: string): RoadEdge[] {
