@@ -10,6 +10,21 @@ import {
 import type RAPIER from '@dimforge/rapier3d-compat';
 import type { RoadGraph } from '../data/RoadGraph.ts';
 import type { PhysicsWorld } from '../core/PhysicsWorld.ts';
+import {
+  CHUNK_SIZE as CHUNK_SIZE_M,
+  STREAM_RADIUS as STREAM_RADIUS_M,
+  WORLD_HALF_SIZE as WORLD_HALF_SIZE_M,
+  DistrictType,
+  clampChunkCoord,
+  getBuildingConfigsForChunk,
+  getDistrictForChunk,
+  getTreeOffsetsForChunk,
+  hash2D,
+  isCentralPlazaChunk,
+  isChunkInWorld,
+} from './worldGeneration.ts';
+
+export { DistrictType } from './worldGeneration.ts';
 
 export interface ChunkCoord {
   x: number;
@@ -19,24 +34,19 @@ export interface ChunkCoord {
 interface LoadedChunk {
   coord: ChunkCoord;
   meshes: Mesh[];
+  materials: StandardMaterial[];
   bodies: RAPIER.RigidBody[];
 }
 
-export enum DistrictType {
-  Downtown = 'Downtown',
-  Residential = 'Residential',
-  Industrial = 'Industrial',
-  Parks = 'Parks',
-}
-
 /**
- * Manages 100m x 100m open-world chunks with a 3x3 active grid, progressive queue loading,
- * procedural district generation, and RoadGraph integration.
+ * Manages 100m x 100m chunks inside a 13x13 (1300m x 1300m) world with a 3x3
+ * active grid, progressive queue loading, deterministic district generation,
+ * and RoadGraph integration.
  */
 export class ChunkManager {
-  public static readonly CHUNK_SIZE = 100;
-  public static readonly STREAM_RADIUS = 1; // 3x3 active grid (player chunk ± 1)
-  public static readonly ARENA_HALF_SIZE = 80; // 160m arena spans -80 to +80
+  public static readonly CHUNK_SIZE = CHUNK_SIZE_M;
+  public static readonly STREAM_RADIUS = STREAM_RADIUS_M; // 3x3 active grid
+  public static readonly WORLD_HALF_SIZE = WORLD_HALF_SIZE_M;
 
   private readonly loadedChunks = new Map<string, LoadedChunk>();
   private readonly loadingQueue: ChunkCoord[] = [];
@@ -59,11 +69,11 @@ export class ChunkManager {
   public update(position: Vector3, _dt: number): void {
     this.processQueues();
 
-    const chunkX = Math.floor(
-      (position.x + ChunkManager.CHUNK_SIZE * 0.5) / ChunkManager.CHUNK_SIZE,
+    const chunkX = clampChunkCoord(
+      Math.floor((position.x + ChunkManager.CHUNK_SIZE * 0.5) / ChunkManager.CHUNK_SIZE),
     );
-    const chunkZ = Math.floor(
-      (position.z + ChunkManager.CHUNK_SIZE * 0.5) / ChunkManager.CHUNK_SIZE,
+    const chunkZ = clampChunkCoord(
+      Math.floor((position.z + ChunkManager.CHUNK_SIZE * 0.5) / ChunkManager.CHUNK_SIZE),
     );
 
     if (this.lastChunkX === chunkX && this.lastChunkZ === chunkZ) {
@@ -94,6 +104,9 @@ export class ChunkManager {
 
     for (let x = centerChunkX - radius; x <= centerChunkX + radius; x++) {
       for (let z = centerChunkZ - radius; z <= centerChunkZ + radius; z++) {
+        if (!isChunkInWorld(x, z)) {
+          continue;
+        }
         const key = `${x},${z}`;
         neededKeys.add(key);
 
@@ -109,6 +122,18 @@ export class ChunkManager {
     }
 
     pendingCoords.sort((a, b) => a.distSq - b.distSq);
+
+    // Drop queued loads that fell outside the new active window. Without this,
+    // a chunk queued under a previous center can load after the player stops,
+    // leaving more than the 3x3 active set resident.
+    for (let i = this.loadingQueue.length - 1; i >= 0; i--) {
+      const coord = this.loadingQueue[i];
+      const key = `${coord.x},${coord.z}`;
+      if (!neededKeys.has(key)) {
+        this.loadingQueue.splice(i, 1);
+        this.queuedKeys.delete(key);
+      }
+    }
 
     for (const item of pendingCoords) {
       const key = `${item.coord.x},${item.coord.z}`;
@@ -149,26 +174,13 @@ export class ChunkManager {
     }
   }
 
-  private getDistrictForChunk(chunkX: number, chunkZ: number): DistrictType {
-    const maxCoord = Math.max(Math.abs(chunkX), Math.abs(chunkZ));
-    if (maxCoord === 1) {
-      return DistrictType.Downtown;
-    }
-    if (maxCoord === 2 || maxCoord === 3) {
-      return DistrictType.Residential;
-    }
-    if (maxCoord === 4 || maxCoord === 5) {
-      return DistrictType.Industrial;
-    }
-    return DistrictType.Parks;
-  }
-
   private loadChunk(chunkX: number, chunkZ: number): void {
     const meshes: Mesh[] = [];
+    const materials: StandardMaterial[] = [];
     const bodies: RAPIER.RigidBody[] = [];
     const worldX = chunkX * ChunkManager.CHUNK_SIZE;
     const worldZ = chunkZ * ChunkManager.CHUNK_SIZE;
-    const district = this.getDistrictForChunk(chunkX, chunkZ);
+    const district = getDistrictForChunk(chunkX, chunkZ);
 
     const roadMat = new StandardMaterial(`roadMat_${chunkX}_${chunkZ}`, this.scene);
     roadMat.diffuseColor = new Color3(0.16, 0.18, 0.22);
@@ -189,21 +201,24 @@ export class ChunkManager {
     const trunkMat = new StandardMaterial(`trunkMat_${chunkX}_${chunkZ}`, this.scene);
     trunkMat.diffuseColor = new Color3(0.42, 0.28, 0.16);
 
+    materials.push(roadMat, sidewalkMat, markingMat, buildingMat, treeMat, trunkMat);
+
+    const tint = 0.9 + hash2D(chunkX, chunkZ, 99) * 0.2;
     switch (district) {
       case DistrictType.Downtown:
-        buildingMat.diffuseColor = new Color3(0.25, 0.32, 0.45);
+        buildingMat.diffuseColor = new Color3(0.25 * tint, 0.32 * tint, 0.45 * tint);
         buildingMat.specularColor = new Color3(0.5, 0.6, 0.7);
         break;
       case DistrictType.Residential:
-        buildingMat.diffuseColor = new Color3(0.72, 0.58, 0.48);
+        buildingMat.diffuseColor = new Color3(0.72 * tint, 0.58 * tint, 0.48 * tint);
         buildingMat.specularColor = new Color3(0.1, 0.1, 0.1);
         break;
       case DistrictType.Industrial:
-        buildingMat.diffuseColor = new Color3(0.45, 0.45, 0.42);
+        buildingMat.diffuseColor = new Color3(0.45 * tint, 0.45 * tint, 0.42 * tint);
         buildingMat.specularColor = new Color3(0.3, 0.3, 0.3);
         break;
       case DistrictType.Parks:
-        buildingMat.diffuseColor = new Color3(0.3, 0.5, 0.35);
+        buildingMat.diffuseColor = new Color3(0.3 * tint, 0.5 * tint, 0.35 * tint);
         buildingMat.specularColor = new Color3(0.1, 0.1, 0.1);
         break;
     }
@@ -212,8 +227,7 @@ export class ChunkManager {
     const roadWidth = 14;
     const sidewalkWidth = 2.5;
 
-    // The arena spans exactly 1.6 chunks, so adjacent chunk roads stay connected
-    // without clamping them into the arena bounds.
+    // Each chunk owns a full 100m cross of roads; adjacent chunks connect.
     const actualRoadWidth = 2 * halfSize;
     const actualRoadDepth = roadWidth;
     const roadCenterX = worldX;
@@ -229,8 +243,6 @@ export class ChunkManager {
     roadXMesh.material = roadMat;
     meshes.push(roadXMesh);
 
-    // North-south road through the chunk so the visible road network matches the
-    // road graph, which connects chunks in all four directions.
     const roadZMesh = MeshBuilder.CreateBox(
       `roadZ_${chunkX}_${chunkZ}`,
       { width: roadWidth, height: 0.16, depth: actualRoadWidth },
@@ -241,167 +253,162 @@ export class ChunkManager {
     roadZMesh.material = roadMat;
     meshes.push(roadZMesh);
 
-    const marking = MeshBuilder.CreateBox(
-      `marking_${chunkX}_${chunkZ}`,
+    const markingX = MeshBuilder.CreateBox(
+      `markingX_${chunkX}_${chunkZ}`,
       { width: Math.min(actualRoadWidth, 20), height: 0.17, depth: 0.35 },
       this.scene,
     );
-    marking.position.set(roadCenterX, 0.06, roadCenterZ);
-    marking.material = markingMat;
-    meshes.push(marking);
+    markingX.position.set(roadCenterX, 0.06, roadCenterZ);
+    markingX.material = markingMat;
+    meshes.push(markingX);
 
-    for (const sideZ of [-1, 1]) {
-      const sidewalk = MeshBuilder.CreateBox(
-        `sidewalk_${chunkX}_${chunkZ}_${sideZ}`,
+    const markingZ = MeshBuilder.CreateBox(
+      `markingZ_${chunkX}_${chunkZ}`,
+      { width: 0.35, height: 0.17, depth: Math.min(actualRoadWidth, 20) },
+      this.scene,
+    );
+    markingZ.position.set(roadCenterX, 0.06, roadCenterZ);
+    markingZ.material = markingMat;
+    meshes.push(markingZ);
+
+    for (const side of [-1, 1]) {
+      const sidewalkX = MeshBuilder.CreateBox(
+        `sidewalkX_${chunkX}_${chunkZ}_${side}`,
         { width: actualRoadWidth, height: 0.22, depth: sidewalkWidth },
         this.scene,
       );
-      sidewalk.position.set(
+      sidewalkX.position.set(
         roadCenterX,
         0.08,
-        roadCenterZ + sideZ * (roadWidth * 0.5 + sidewalkWidth * 0.5),
+        roadCenterZ + side * (roadWidth * 0.5 + sidewalkWidth * 0.5),
       );
-      sidewalk.receiveShadows = true;
-      sidewalk.material = sidewalkMat;
-      meshes.push(sidewalk);
+      sidewalkX.receiveShadows = true;
+      sidewalkX.material = sidewalkMat;
+      meshes.push(sidewalkX);
+
+      const sidewalkZ = MeshBuilder.CreateBox(
+        `sidewalkZ_${chunkX}_${chunkZ}_${side}`,
+        { width: sidewalkWidth, height: 0.22, depth: actualRoadWidth },
+        this.scene,
+      );
+      sidewalkZ.position.set(
+        roadCenterX + side * (roadWidth * 0.5 + sidewalkWidth * 0.5),
+        0.08,
+        roadCenterZ,
+      );
+      sidewalkZ.receiveShadows = true;
+      sidewalkZ.material = sidewalkMat;
+      meshes.push(sidewalkZ);
     }
 
-    const roadBody = this.physics.createStaticBox(
-      { x: actualRoadWidth * 0.5, y: 0.075, z: actualRoadDepth * 0.5 },
-      { x: roadCenterX, y: -0.075, z: roadCenterZ },
-      { friction: 0.8, restitution: 0.1 },
+    bodies.push(
+      this.physics.createStaticBox(
+        { x: actualRoadWidth * 0.5, y: 0.075, z: actualRoadDepth * 0.5 },
+        { x: roadCenterX, y: -0.075, z: roadCenterZ },
+        { friction: 0.8, restitution: 0.1 },
+      ),
+      this.physics.createStaticBox(
+        { x: actualRoadDepth * 0.5, y: 0.075, z: actualRoadWidth * 0.5 },
+        { x: roadCenterX, y: -0.075, z: roadCenterZ },
+        { friction: 0.8, restitution: 0.1 },
+      ),
     );
-    bodies.push(roadBody);
 
     // Register with RoadGraph
     this.roadGraph.addChunkRoads(chunkX, chunkZ, roadCenterX, roadCenterZ);
 
-    if (district === DistrictType.Parks) {
-      const parkGround = MeshBuilder.CreateBox(
-        `parkGround_${chunkX}_${chunkZ}`,
-        { width: ChunkManager.CHUNK_SIZE - 18, height: 0.12, depth: ChunkManager.CHUNK_SIZE - 18 },
+    const isPlaza = isCentralPlazaChunk(chunkX, chunkZ);
+    if (isPlaza || district === DistrictType.Parks) {
+      const groundMesh = MeshBuilder.CreateBox(
+        `${isPlaza ? 'plazaGround' : 'parkGround'}_${chunkX}_${chunkZ}`,
+        {
+          width: ChunkManager.CHUNK_SIZE - 18,
+          height: 0.12,
+          depth: ChunkManager.CHUNK_SIZE - 18,
+        },
         this.scene,
       );
-      parkGround.position.set(worldX, 0.04, worldZ);
-      parkGround.receiveShadows = true;
-      parkGround.material = buildingMat;
-      meshes.push(parkGround);
+      groundMesh.position.set(worldX, 0.04, worldZ);
+      groundMesh.receiveShadows = true;
+      groundMesh.material = isPlaza ? sidewalkMat : buildingMat;
+      meshes.push(groundMesh);
+    }
 
-      const treeOffsets = [
-        { x: -25, z: -25 },
-        { x: 25, z: -25 },
-        { x: -25, z: 25 },
-        { x: 25, z: 25 },
-        { x: 0, z: 30 },
-      ];
+    const buildingConfigs = getBuildingConfigsForChunk(district, chunkX, chunkZ);
+    for (let i = 0; i < buildingConfigs.length; i++) {
+      const cfg = buildingConfigs[i];
+      const bX = worldX + cfg.xOffset;
+      const bZ = worldZ + cfg.zOffset;
+      const bY = cfg.height * 0.5;
 
-      for (const t of treeOffsets) {
-        const trunk = MeshBuilder.CreateCylinder(
-          `trunk_${chunkX}_${chunkZ}_${t.x}`,
-          { diameter: 0.8, height: 4 },
-          this.scene,
-        );
-        trunk.position.set(worldX + t.x, 2, worldZ + t.z);
-        trunk.material = trunkMat;
-        this.shadowGenerator.addShadowCaster(trunk);
-        meshes.push(trunk);
+      const bMesh = MeshBuilder.CreateBox(
+        `building_${chunkX}_${chunkZ}_${i}`,
+        { width: cfg.width, height: cfg.height, depth: cfg.depth },
+        this.scene,
+      );
+      bMesh.position.set(bX, bY, bZ);
+      bMesh.receiveShadows = true;
+      bMesh.material = buildingMat;
+      this.shadowGenerator.addShadowCaster(bMesh);
+      meshes.push(bMesh);
 
-        const foliage = MeshBuilder.CreateSphere(
-          `foliage_${chunkX}_${chunkZ}_${t.x}`,
-          { diameter: 4.5, segments: 8 },
-          this.scene,
-        );
-        foliage.position.set(worldX + t.x, 4.5, worldZ + t.z);
-        foliage.material = treeMat;
-        this.shadowGenerator.addShadowCaster(foliage);
-        meshes.push(foliage);
-      }
-    } else {
-      const bConfigs = this.getBuildingConfigsForDistrict(district, chunkX, chunkZ);
-
-      for (let i = 0; i < bConfigs.length; i++) {
-        const cfg = bConfigs[i];
-        let bX = worldX + cfg.xOffset;
-        if (chunkX === 1) {
-          bX = Math.max(bX, ChunkManager.ARENA_HALF_SIZE + cfg.w * 0.5 + 2);
-        } else if (chunkX === -1) {
-          bX = Math.min(bX, -ChunkManager.ARENA_HALF_SIZE - cfg.w * 0.5 - 2);
-        }
-
-        let bZ = worldZ + cfg.zOffset;
-        if (chunkZ === 1) {
-          bZ = Math.max(bZ, ChunkManager.ARENA_HALF_SIZE + cfg.d * 0.5 + 2);
-        } else if (chunkZ === -1) {
-          bZ = Math.min(bZ, -ChunkManager.ARENA_HALF_SIZE - cfg.d * 0.5 - 2);
-        }
-        const bY = cfg.h * 0.5;
-
-        const bMesh = MeshBuilder.CreateBox(
-          `building_${chunkX}_${chunkZ}_${i}`,
-          { width: cfg.w, height: cfg.h, depth: cfg.d },
-          this.scene,
-        );
-        bMesh.position.set(bX, bY, bZ);
-        bMesh.receiveShadows = true;
-        bMesh.material = buildingMat;
-        this.shadowGenerator.addShadowCaster(bMesh);
-        meshes.push(bMesh);
-
-        const bBody = this.physics.createStaticBox(
-          { x: cfg.w * 0.5, y: cfg.h * 0.5, z: cfg.d * 0.5 },
+      bodies.push(
+        this.physics.createStaticBox(
+          { x: cfg.width * 0.5, y: cfg.height * 0.5, z: cfg.depth * 0.5 },
           { x: bX, y: bY, z: bZ },
           { friction: 0.8, restitution: 0.05 },
+        ),
+      );
+
+      if (cfg.landmark) {
+        const roof = MeshBuilder.CreateBox(
+          `landmark_${chunkX}_${chunkZ}_${i}`,
+          { width: 2.5, height: 6, depth: 2.5 },
+          this.scene,
         );
-        bodies.push(bBody);
+        roof.position.set(bX, cfg.height + 3, bZ);
+        roof.material = buildingMat;
+        meshes.push(roof);
       }
+    }
+
+    for (const t of getTreeOffsetsForChunk(district, chunkX, chunkZ)) {
+      const trunk = MeshBuilder.CreateCylinder(
+        `trunk_${chunkX}_${chunkZ}_${t.x}_${t.z}`,
+        { diameter: 0.8, height: 4 },
+        this.scene,
+      );
+      trunk.position.set(worldX + t.x, 2, worldZ + t.z);
+      trunk.material = trunkMat;
+      this.shadowGenerator.addShadowCaster(trunk);
+      meshes.push(trunk);
+
+      const foliage = MeshBuilder.CreateSphere(
+        `foliage_${chunkX}_${chunkZ}_${t.x}_${t.z}`,
+        { diameter: 4.5, segments: 8 },
+        this.scene,
+      );
+      foliage.position.set(worldX + t.x, 4.5, worldZ + t.z);
+      foliage.material = treeMat;
+      this.shadowGenerator.addShadowCaster(foliage);
+      meshes.push(foliage);
     }
 
     this.loadedChunks.set(`${chunkX},${chunkZ}`, {
       coord: { x: chunkX, z: chunkZ },
       meshes,
+      materials,
       bodies,
     });
-  }
-
-  private getBuildingConfigsForDistrict(
-    district: DistrictType,
-    chunkX: number,
-    chunkZ: number,
-  ): Array<{ xOffset: number; zOffset: number; w: number; h: number; d: number }> {
-    // Use chunkZ to vary building layout across chunks
-    const zVariation = chunkZ % 3;
-    switch (district) {
-      case DistrictType.Downtown:
-        return [
-          { xOffset: chunkX > 0 ? 30 : -30, zOffset: 26 + zVariation * 2, w: 18, h: 48, d: 18 },
-          { xOffset: chunkX > 0 ? 30 : -30, zOffset: -26 + zVariation * 2, w: 20, h: 56, d: 20 },
-        ];
-      case DistrictType.Residential:
-        return [
-          { xOffset: chunkX > 0 ? 28 : -28, zOffset: 24 + zVariation * 2, w: 14, h: 8, d: 12 },
-          { xOffset: chunkX > 0 ? 28 : -28, zOffset: -24 + zVariation * 2, w: 15, h: 10, d: 14 },
-        ];
-      case DistrictType.Industrial:
-        return [
-          { xOffset: chunkX > 0 ? 32 : -32, zOffset: 25 + zVariation * 2, w: 26, h: 14, d: 22 },
-          { xOffset: chunkX > 0 ? 32 : -32, zOffset: -25 + zVariation * 2, w: 28, h: 16, d: 24 },
-        ];
-      case DistrictType.Parks:
-        return [
-          { xOffset: chunkX > 0 ? 30 : -30, zOffset: 25 + zVariation * 2, w: 16, h: 20, d: 16 },
-        ];
-      default:
-        return [
-          { xOffset: chunkX > 0 ? 30 : -30, zOffset: 25 + zVariation * 2, w: 16, h: 20, d: 16 },
-        ];
-    }
   }
 
   private unloadChunk(key: string, chunk: LoadedChunk): void {
     for (const mesh of chunk.meshes) {
       this.shadowGenerator.removeShadowCaster(mesh);
-      mesh.material?.dispose();
       mesh.dispose();
+    }
+    for (const material of chunk.materials) {
+      material.dispose();
     }
     for (const body of chunk.bodies) {
       this.physics.world.removeRigidBody(body);

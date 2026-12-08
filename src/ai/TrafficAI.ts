@@ -162,7 +162,7 @@ export class TrafficAI {
   }
 
   private trySpawnVehicleAtProbe(): boolean {
-    const node = this.roadGraph.getNearestIntersection(this.scratchPos, 60);
+    const node = this.roadGraph.getNearestIntersection(this.scratchPos, 80);
     if (!node) {
       console.log(`[TrafficAI] No road node found near probe ${this.scratchPos.x.toFixed(1)}, ${this.scratchPos.z.toFixed(1)}`);
       return false;
@@ -211,7 +211,7 @@ export class TrafficAI {
       playerPosition.z + (Math.random() - 0.5) * 80,
     );
 
-    const node = this.roadGraph.getNearestIntersection(this.scratchPos, 60);
+    const node = this.roadGraph.getNearestIntersection(this.scratchPos, 80);
     if (!node) {
       return;
     }

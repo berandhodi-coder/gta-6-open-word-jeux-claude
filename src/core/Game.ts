@@ -17,7 +17,10 @@ import {
 } from './ecs.ts';
 import { InputManager } from './InputManager.ts';
 import { PhysicsWorld } from './PhysicsWorld.ts';
+import { computeFrameTiming } from './frameTiming.ts';
 import { TrafficAIController } from '../ai/TrafficAIController.ts';
+import { createMissionMarker } from '../missions/MissionMarker.ts';
+import { MissionManager } from '../missions/MissionManager.ts';
 
 /**
  * Top-level game coordinator owning the Babylon.js renderer, Rapier physics world,
@@ -44,6 +47,7 @@ export class Game {
   private hud: HudOverlay | null = null;
   private minimap: Minimap | null = null;
   private trafficAIController: TrafficAIController | null = null;
+  private missionManager: MissionManager | null = null;
 
   private readonly cars: Car[] = [];
   private activeCar: Car | null = null;
@@ -152,6 +156,8 @@ export class Game {
     );
 
     this.hud = new HudOverlay();
+    this.missionManager = new MissionManager(createMissionMarker(this.scene));
+    this.missionManager.start();
     this.minimap = new Minimap(
       this.roadGraph,
       () => this.thirdPersonCamera?.getYaw() ?? 0,
@@ -162,6 +168,7 @@ export class Game {
             ? this.player.getPosition()
             : new Vector3(),
       () => this.cars,
+      () => this.missionManager?.getTarget() ?? null,
     );
 
     window.addEventListener('resize', this.handleResize);
@@ -187,6 +194,9 @@ export class Game {
 
     this.minimap?.dispose();
     this.minimap = null;
+
+    this.missionManager?.dispose();
+    this.missionManager = null;
 
     this.hud?.dispose();
     this.hud = null;
@@ -231,9 +241,10 @@ export class Game {
     // Buffer edge-triggered frame inputs before fixed steps so high-FPS frames never drop taps.
     this.player?.captureFrameInput(this.input);
 
-    // Clamp frame delta to prevent spiral of death after tab switches or hitches.
-    const frameDt = Math.min(Math.max(rawDt, 0), Game.MAX_FRAME_DT);
-    this.accumulator += frameDt;
+    // Physics stays clamped for stability; mission timers use the unclamped
+    // wall-clock delta so low FPS or long hitches do not slow them down.
+    const timing = computeFrameTiming(rawDt, Game.MAX_FRAME_DT);
+    this.accumulator += timing.simulationDt;
 
     while (this.accumulator >= Game.FIXED_TIMESTEP) {
       this.fixedUpdate(Game.FIXED_TIMESTEP);
@@ -241,7 +252,7 @@ export class Game {
     }
 
     const alpha = this.accumulator / Game.FIXED_TIMESTEP;
-    this.update(frameDt, alpha);
+    this.update(timing.simulationDt, alpha, timing.missionDt);
 
     this.scene.render();
     this.input.endFrame();
@@ -273,7 +284,7 @@ export class Game {
   /**
    * Variable-rate frame update for vehicle enter/exit, interpolated transforms, camera, and HUD.
    */
-  private update(dt: number, alpha: number): void {
+  private update(dt: number, alpha: number, missionDt: number): void {
     if (this.input.wasKeyPressed('KeyR') && this.basicScene) {
       this.basicScene.resetTestCube();
     }
@@ -285,6 +296,24 @@ export class Game {
         this.exitActiveCar();
       } else if (nearbyCar) {
         this.enterCar(nearbyCar);
+      }
+    }
+
+    if (this.input.wasKeyPressed('KeyM')) {
+      this.missionManager?.restartOrAdvance();
+    }
+
+    if (this.missionManager) {
+      const focusPos = this.activeCar
+        ? this.activeCar.getInterpolatedPosition(alpha)
+        : this.player?.getInterpolatedPosition(alpha);
+      if (focusPos) {
+        // Timed missions follow real elapsed time; tab suspension counts as
+        // elapsed time rather than pausing the mission clock.
+        this.missionManager.update(missionDt, {
+          playerPosition: { x: focusPos.x, y: focusPos.y, z: focusPos.z },
+          isDriving: this.activeCar !== null,
+        });
       }
     }
 
@@ -322,6 +351,7 @@ export class Game {
           fps: this.engine.getFps(),
           loadedChunks: this.chunkManager?.getLoadedChunkCount() ?? 0,
           timeOfDay: this.worldTime?.getTimeOfDay ?? 12,
+          mission: this.missionManager?.getHudState() ?? null,
         });
       } else {
         const playerPos = this.player.getInterpolatedPosition(alpha);
@@ -341,6 +371,7 @@ export class Game {
           fps: this.engine.getFps(),
           loadedChunks: this.chunkManager?.getLoadedChunkCount() ?? 0,
           timeOfDay: this.worldTime?.getTimeOfDay ?? 12,
+          mission: this.missionManager?.getHudState() ?? null,
         });
       }
       this.trafficAIController?.updateHUD(this.hud?.getState() || {

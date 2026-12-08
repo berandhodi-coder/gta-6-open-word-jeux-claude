@@ -1,6 +1,12 @@
 import type { RoadGraph } from '../data/RoadGraph.ts';
 import type { Vector3 } from '@babylonjs/core';
 import type { Car } from '../vehicles/Car.ts';
+import { clampToCircle, worldToMap } from './minimapMath.ts';
+
+export interface MinimapMissionTarget {
+  x: number;
+  z: number;
+}
 
 /**
  * Clean, readable minimap rendered onto a canvas overlay.
@@ -19,6 +25,7 @@ export class Minimap {
     private readonly getCameraYaw: () => number,
     private readonly getTargetPosition: () => Vector3,
     private readonly getCars: () => Car[],
+    private readonly getMissionTarget: () => MinimapMissionTarget | null = () => null,
   ) {
     this.container = document.createElement('div');
     this.container.style.position = 'absolute';
@@ -114,6 +121,50 @@ export class Minimap {
     ctx.lineTo(-6, 7);
     ctx.closePath();
     ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    this.drawMissionTarget(targetPos, yaw, cx, cy);
+  }
+
+  private drawMissionTarget(
+    targetPos: Vector3,
+    yaw: number,
+    cx: number,
+    cy: number,
+  ): void {
+    const target = this.getMissionTarget();
+    if (!target) {
+      return;
+    }
+
+    const projected = worldToMap(
+      target.x,
+      target.z,
+      targetPos.x,
+      targetPos.z,
+      yaw,
+      cx,
+      cy,
+    );
+    const point = clampToCircle(projected.x, projected.y, cx, cy, cx - 10);
+    const pulse = 0.7 + 0.3 * Math.sin(performance.now() * 0.006);
+
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.translate(point.x, point.y);
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = '#facc15';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, -7);
+    ctx.lineTo(7, 0);
+    ctx.lineTo(0, 7);
+    ctx.lineTo(-7, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1;
     ctx.stroke();
     ctx.restore();
   }

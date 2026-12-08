@@ -1,4 +1,7 @@
-import { Vector3 } from '@babylonjs/core';
+export interface RoadGraphPoint {
+  x: number;
+  z: number;
+}
 
 export interface RoadNode {
   id: string;
@@ -92,9 +95,25 @@ export class RoadGraph {
 
   /**
    * Safely removes nodes and edges associated with an unloading chunk.
+   * Every edge incident to the removed center node is deleted, regardless of
+   * which chunk originally registered it, so no edge can point at a missing node.
    */
   public removeChunkRoads(chunkX: number, chunkZ: number): void {
     const chunkKey = `${chunkX},${chunkZ}`;
+    const centerNodeId = `node_${chunkX}_${chunkZ}_center`;
+
+    for (const [edgeId, edge] of this.edges) {
+      if (edge.fromId === centerNodeId || edge.toId === centerNodeId) {
+        this.edges.delete(edgeId);
+        for (const edgeIds of this.chunkEdges.values()) {
+          const index = edgeIds.indexOf(edgeId);
+          if (index !== -1) {
+            edgeIds.splice(index, 1);
+          }
+        }
+      }
+    }
+
     const nodeIds = this.chunkNodes.get(chunkKey);
     if (nodeIds) {
       for (const id of nodeIds) {
@@ -103,19 +122,16 @@ export class RoadGraph {
       this.chunkNodes.delete(chunkKey);
     }
 
-    const edgeIds = this.chunkEdges.get(chunkKey);
-    if (edgeIds) {
-      for (const id of edgeIds) {
-        this.edges.delete(id);
-      }
-      this.chunkEdges.delete(chunkKey);
-    }
+    this.chunkEdges.delete(chunkKey);
   }
 
   /**
    * Finds the nearest road intersection node to a given world position.
    */
-  public getNearestIntersection(pos: Vector3, maxDist: number = 50): RoadNode | null {
+  public getNearestIntersection(
+    pos: RoadGraphPoint,
+    maxDist: number = 50,
+  ): RoadNode | null {
     let nearest: RoadNode | null = null;
     let minDistSq = maxDist * maxDist;
 
@@ -142,15 +158,34 @@ export class RoadGraph {
 
   /**
    * Returns all edges connected to a specific intersection node.
+   * Edges whose endpoints are missing are filtered defensively.
    */
   public getConnectedEdges(nodeId: string): RoadEdge[] {
     const results: RoadEdge[] = [];
     for (const edge of this.edges.values()) {
-      if (edge.fromId === nodeId || edge.toId === nodeId) {
+      if (
+        (edge.fromId === nodeId || edge.toId === nodeId) &&
+        this.nodes.has(edge.fromId) &&
+        this.nodes.has(edge.toId)
+      ) {
         results.push(edge);
       }
     }
     return results;
+  }
+
+  /**
+   * Number of currently registered intersections. Useful for tests and diagnostics.
+   */
+  public getNodeCount(): number {
+    return this.nodes.size;
+  }
+
+  /**
+   * Number of currently registered road edges. Useful for tests and diagnostics.
+   */
+  public getEdgeCount(): number {
+    return this.edges.size;
   }
 
   /**

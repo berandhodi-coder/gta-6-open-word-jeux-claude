@@ -19,6 +19,7 @@ import {
   type GameWorld,
 } from '../core/ecs.ts';
 import type { PhysicsWorld, QuatLike, Vec3Like } from '../core/PhysicsWorld.ts';
+import { WORLD_HALF_SIZE } from './worldGeneration.ts';
 
 /**
  * Handle returned by `createBasicScene` exposing test-scene entities and helpers.
@@ -68,8 +69,8 @@ function createGroundGridTexture(scene: Scene): DynamicTexture {
   ctx.strokeRect(0, 0, size, size);
 
   texture.update();
-  texture.uScale = 40;
-  texture.vScale = 40;
+  texture.uScale = 65;
+  texture.vScale = 65;
   texture.anisotropicFilteringLevel = 8;
 
   return texture;
@@ -434,7 +435,7 @@ export function createBasicScene(
   scene.clearColor = new Color4(0.54, 0.71, 0.88, 1.0);
   scene.fogMode = Scene.FOGMODE_EXP2;
   scene.fogColor = new Color3(0.54, 0.71, 0.88);
-  scene.fogDensity = 0.006;
+  scene.fogDensity = 0.0025;
 
   // Ambient sky/ground fill light
   const hemiLight = new HemisphericLight('hemiLight', new Vector3(0, 1, 0), scene);
@@ -455,10 +456,10 @@ export function createBasicScene(
   const shadowGenerator = new ShadowGenerator(2048, sunLight);
   shadowGenerator.usePercentageCloserFiltering = true;
 
-  // Static ground slab: 160m x 1m x 160m with top surface at y = 0.
-  const groundWidth = 160;
+  // Static ground slab: 1300m x 1m x 1300m with top surface at y = 0.
+  const groundWidth = WORLD_HALF_SIZE * 2;
   const groundThickness = 1;
-  const groundDepth = 160;
+  const groundDepth = WORLD_HALF_SIZE * 2;
   const groundY = -groundThickness * 0.5;
 
   const groundMesh = MeshBuilder.CreateBox(
@@ -479,6 +480,37 @@ export function createBasicScene(
     { x: 0, y: groundY, z: 0 },
     { friction: 0.85, restitution: 0.15 },
   );
+
+  // Invisible boundary walls keep the player and vehicles on the finite ground.
+  const boundaryHeight = 12;
+  const boundaryThickness = 2;
+  const boundaryY = boundaryHeight * 0.5;
+  const boundaryHalfHeight = boundaryHeight * 0.5;
+  const boundaryHalfThickness = boundaryThickness * 0.5;
+  const boundaryWalls: Array<{ half: Vec3Like; position: Vec3Like }> = [
+    {
+      half: { x: WORLD_HALF_SIZE, y: boundaryHalfHeight, z: boundaryHalfThickness },
+      position: { x: 0, y: boundaryY, z: WORLD_HALF_SIZE },
+    },
+    {
+      half: { x: WORLD_HALF_SIZE, y: boundaryHalfHeight, z: boundaryHalfThickness },
+      position: { x: 0, y: boundaryY, z: -WORLD_HALF_SIZE },
+    },
+    {
+      half: { x: boundaryHalfThickness, y: boundaryHalfHeight, z: WORLD_HALF_SIZE },
+      position: { x: WORLD_HALF_SIZE, y: boundaryY, z: 0 },
+    },
+    {
+      half: { x: boundaryHalfThickness, y: boundaryHalfHeight, z: WORLD_HALF_SIZE },
+      position: { x: -WORLD_HALF_SIZE, y: boundaryY, z: 0 },
+    },
+  ];
+  for (const wall of boundaryWalls) {
+    physics.createStaticBox(wall.half, wall.position, {
+      friction: 0.8,
+      restitution: 0.1,
+    });
+  }
 
   // Obstacles: stairs, ramps, walls, and static/dynamic boxes
   createTestObstacles(scene, physics, ecsWorld, shadowGenerator);
