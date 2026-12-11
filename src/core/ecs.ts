@@ -1,10 +1,12 @@
 import { AbstractMesh, Quaternion, Vector3 } from '@babylonjs/core';
 import type RAPIER from '@dimforge/rapier3d-compat';
 import {
+  addComponent,
   addComponents,
   addEntity,
   createWorld,
   query,
+  removeComponent,
   soa,
   type EntityId,
   type World,
@@ -162,6 +164,22 @@ export function spawnKinematicEntity(
   world.meshes.set(eid, mesh);
 
   return eid;
+}
+
+/**
+ * Transitions an existing entity from kinematic AI/character updates to dynamic Rapier physics sync.
+ */
+export function promoteKinematicToDynamicEntity(world: GameWorld, eid: EntityId): void {
+  removeComponent(world, eid, KinematicCharacterTag);
+  addComponent(world, eid, DynamicBodyTag);
+}
+
+/**
+ * Transitions an existing entity from dynamic Rapier physics sync back to kinematic updates.
+ */
+export function demoteDynamicToKinematicEntity(world: GameWorld, eid: EntityId): void {
+  removeComponent(world, eid, DynamicBodyTag);
+  addComponent(world, eid, KinematicCharacterTag);
 }
 
 /**

@@ -11,7 +11,8 @@ import {
   StandardMaterial,
   Vector3,
 } from '@babylonjs/core';
-import type { EntityId } from 'bitecs';
+import type RAPIER from '@dimforge/rapier3d-compat';
+import { removeEntity, type EntityId } from 'bitecs';
 import {
   PreviousTransform,
   Transform,
@@ -19,7 +20,13 @@ import {
   type GameWorld,
 } from '../core/ecs.ts';
 import type { PhysicsWorld, QuatLike, Vec3Like } from '../core/PhysicsWorld.ts';
-import { WORLD_HALF_SIZE } from './worldGeneration.ts';
+import {
+  WORLD_CENTER_OFFSET,
+  WORLD_HALF_SIZE,
+  WORLD_MAX_COORD,
+  WORLD_MIN_COORD,
+  WORLD_SIZE,
+} from './worldGeneration.ts';
 
 /**
  * Handle returned by `createBasicScene` exposing test-scene entities and helpers.
@@ -30,6 +37,7 @@ export interface BasicSceneHandle {
   sunLight: DirectionalLight;
   hemiLight: HemisphericLight;
   resetTestCube: () => void;
+  dispose: () => void;
 }
 
 const CUBE_START_POS = { x: 0, y: 6.5, z: -2 };
@@ -69,8 +77,9 @@ function createGroundGridTexture(scene: Scene): DynamicTexture {
   ctx.strokeRect(0, 0, size, size);
 
   texture.update();
-  texture.uScale = 65;
-  texture.vScale = 65;
+  const tileScale = WORLD_SIZE / 20;
+  texture.uScale = tileScale;
+  texture.vScale = tileScale;
   texture.anisotropicFilteringLevel = 8;
 
   return texture;
@@ -87,6 +96,7 @@ function createStaticObstacleBox(
   size: Vec3Like,
   position: Vec3Like,
   material: StandardMaterial,
+  staticBodies: RAPIER.RigidBody[],
   rotation?: QuatLike,
 ): void {
   const mesh = MeshBuilder.CreateBox(
@@ -109,11 +119,12 @@ function createStaticObstacleBox(
 
   shadowGenerator.addShadowCaster(mesh);
 
-  physics.createStaticBox(
+  const body = physics.createStaticBox(
     { x: size.x * 0.5, y: size.y * 0.5, z: size.z * 0.5 },
     position,
     { friction: 0.85, restitution: 0.08, rotation },
   );
+  staticBodies.push(body);
 }
 
 /**
@@ -128,6 +139,7 @@ function createDynamicCrate(
   size: Vec3Like,
   position: Vec3Like,
   material: StandardMaterial,
+  dynamicEntities: EntityId[],
 ): EntityId {
   const mesh = MeshBuilder.CreateBox(
     name,
@@ -144,7 +156,9 @@ function createDynamicCrate(
     { density: 0.8, friction: 0.7, restitution: 0.15 },
   );
 
-  return spawnDynamicPhysicsEntity(ecsWorld, body, mesh);
+  const eid = spawnDynamicPhysicsEntity(ecsWorld, body, mesh);
+  dynamicEntities.push(eid);
+  return eid;
 }
 
 /**
@@ -156,6 +170,8 @@ function createTestObstacles(
   physics: PhysicsWorld,
   ecsWorld: GameWorld,
   shadowGenerator: ShadowGenerator,
+  staticBodies: RAPIER.RigidBody[],
+  dynamicEntities: EntityId[],
 ): void {
   const concreteMat = new StandardMaterial('concreteMat', scene);
   concreteMat.diffuseColor = new Color3(0.58, 0.61, 0.65);
@@ -196,6 +212,7 @@ function createTestObstacles(
       { x: stepWidth, y: height, z: stepDepth },
       { x: stairsX, y: height * 0.5, z },
       concreteMat,
+      staticBodies,
     );
   }
 
@@ -213,6 +230,7 @@ function createTestObstacles(
       z: stairsStartZ - stepCount * stepDepth - 1.375,
     },
     concreteMat,
+    staticBodies,
   );
 
   // 2. Walkable 22-degree ramp + upper platform (tests slope climbing & snap-to-ground)
@@ -233,6 +251,7 @@ function createTestObstacles(
     { x: rampWidth, y: rampThickness, z: rampLength },
     { x: 6.5, y: rampCenterY, z: rampCenterZ },
     rampMat,
+    staticBodies,
     { x: rampQuat.x, y: rampQuat.y, z: rampQuat.z, w: rampQuat.w },
   );
 
@@ -254,6 +273,7 @@ function createTestObstacles(
     { x: rampWidth, y: rampTopY, z: 3.2 },
     { x: 6.5, y: rampTopY * 0.5, z: rampTopZ - 1.6 },
     concreteMat,
+    staticBodies,
   );
 
   // 3. Steep 56-degree slope (exceeds maxSlopeClimbAngle -> tests slope slide limit)
@@ -272,6 +292,7 @@ function createTestObstacles(
     { x: 2.8, y: steepThick, z: steepLen },
     { x: 11.2, y: steepCenterY, z: -2.0 },
     steepMat,
+    staticBodies,
     { x: steepQuat.x, y: steepQuat.y, z: steepQuat.z, w: steepQuat.w },
   );
 
@@ -284,6 +305,7 @@ function createTestObstacles(
     { x: 10.0, y: 4.0, z: 0.6 },
     { x: 0, y: 2.0, z: -12.0 },
     wallMat,
+    staticBodies,
   );
   createStaticObstacleBox(
     scene,
@@ -293,6 +315,7 @@ function createTestObstacles(
     { x: 0.6, y: 4.0, z: 8.0 },
     { x: -13.0, y: 2.0, z: -4.0 },
     wallMat,
+    staticBodies,
   );
   // Corridor wall near center-right to easily back the camera against a wall
   createStaticObstacleBox(
@@ -303,6 +326,7 @@ function createTestObstacles(
     { x: 0.6, y: 3.6, z: 7.0 },
     { x: 14.5, y: 1.8, z: 2.0 },
     wallMat,
+    staticBodies,
   );
 
   // 5. Static step/jump boxes of varied heights
@@ -314,6 +338,7 @@ function createTestObstacles(
     { x: 1.8, y: 0.35, z: 1.8 },
     { x: -3.2, y: 0.175, z: 4.5 },
     crateMat,
+    staticBodies,
   );
   createStaticObstacleBox(
     scene,
@@ -323,6 +348,7 @@ function createTestObstacles(
     { x: 1.6, y: 0.8, z: 1.6 },
     { x: -3.2, y: 0.4, z: 1.8 },
     crateMat,
+    staticBodies,
   );
   createStaticObstacleBox(
     scene,
@@ -332,6 +358,7 @@ function createTestObstacles(
     { x: 1.6, y: 1.35, z: 1.6 },
     { x: -3.2, y: 0.675, z: -0.6 },
     crateMat,
+    staticBodies,
   );
 
   // 6. Dynamic pushable crates (tests controller dynamic impulse interaction)
@@ -344,6 +371,7 @@ function createTestObstacles(
     { x: 0.9, y: 0.9, z: 0.9 },
     { x: 2.5, y: 0.45, z: 4.0 },
     crateMat,
+    dynamicEntities,
   );
   createDynamicCrate(
     scene,
@@ -354,6 +382,7 @@ function createTestObstacles(
     { x: 0.9, y: 0.9, z: 0.9 },
     { x: 3.7, y: 0.45, z: 4.4 },
     crateMat,
+    dynamicEntities,
   );
   createDynamicCrate(
     scene,
@@ -364,6 +393,7 @@ function createTestObstacles(
     { x: 0.75, y: 0.75, z: 0.75 },
     { x: 3.1, y: 1.3, z: 4.2 },
     crateMat,
+    dynamicEntities,
   );
 
   // 7. Big stunt jump ramp for vehicles (wide, 20-degree launch slope, flush entry at y = 0)
@@ -388,6 +418,7 @@ function createTestObstacles(
     { x: bigRampWidth, y: bigRampThick, z: bigRampLen },
     { x: 26.0, y: bigRampCenterY, z: -8.0 },
     stuntMat,
+    staticBodies,
     {
       x: bigRampQuat.x,
       y: bigRampQuat.y,
@@ -417,6 +448,7 @@ function createTestObstacles(
       { x: 0.7, y: 1.3, z: 0.7 },
       { x: px, y: 0.65, z: pz },
       pylonMat,
+      staticBodies,
     );
   }
 }
@@ -456,18 +488,21 @@ export function createBasicScene(
   const shadowGenerator = new ShadowGenerator(2048, sunLight);
   shadowGenerator.usePercentageCloserFiltering = true;
 
-  // Static ground slab: 1300m x 1m x 1300m with top surface at y = 0.
-  const groundWidth = WORLD_HALF_SIZE * 2;
+  // Visual far-horizon fallback slab: sits at top y = -1.2 below per-chunk dry land (y = 0)
+  // and sunken Bouregreg/Atlantic water surfaces (y = -0.35) so ChunkManager's streamed
+  // land/water surfaces render cleanly without z-fighting. Ground physics colliders are
+  // always streamed per 100m chunk by ChunkManager.
+  const groundWidth = WORLD_SIZE;
   const groundThickness = 1;
-  const groundDepth = WORLD_HALF_SIZE * 2;
-  const groundY = -groundThickness * 0.5;
+  const groundDepth = WORLD_SIZE;
+  const groundY = -1.2 - groundThickness * 0.5;
 
   const groundMesh = MeshBuilder.CreateBox(
     'ground',
     { width: groundWidth, height: groundThickness, depth: groundDepth },
     scene,
   );
-  groundMesh.position.set(0, groundY, 0);
+  groundMesh.position.set(WORLD_CENTER_OFFSET, groundY, WORLD_CENTER_OFFSET);
   groundMesh.receiveShadows = true;
 
   const groundMaterial = new StandardMaterial('groundMat', scene);
@@ -475,13 +510,10 @@ export function createBasicScene(
   groundMaterial.specularColor = new Color3(0.08, 0.08, 0.08);
   groundMesh.material = groundMaterial;
 
-  physics.createStaticBox(
-    { x: groundWidth * 0.5, y: groundThickness * 0.5, z: groundDepth * 0.5 },
-    { x: 0, y: groundY, z: 0 },
-    { friction: 0.85, restitution: 0.15 },
-  );
+  const staticBodies: RAPIER.RigidBody[] = [];
+  const dynamicEntities: EntityId[] = [];
 
-  // Invisible boundary walls keep the player and vehicles on the finite ground.
+  // Invisible boundary walls keep the player and vehicles inside [-6550, +6450].
   const boundaryHeight = 12;
   const boundaryThickness = 2;
   const boundaryY = boundaryHeight * 0.5;
@@ -490,30 +522,39 @@ export function createBasicScene(
   const boundaryWalls: Array<{ half: Vec3Like; position: Vec3Like }> = [
     {
       half: { x: WORLD_HALF_SIZE, y: boundaryHalfHeight, z: boundaryHalfThickness },
-      position: { x: 0, y: boundaryY, z: WORLD_HALF_SIZE },
+      position: { x: WORLD_CENTER_OFFSET, y: boundaryY, z: WORLD_MAX_COORD },
     },
     {
       half: { x: WORLD_HALF_SIZE, y: boundaryHalfHeight, z: boundaryHalfThickness },
-      position: { x: 0, y: boundaryY, z: -WORLD_HALF_SIZE },
+      position: { x: WORLD_CENTER_OFFSET, y: boundaryY, z: WORLD_MIN_COORD },
     },
     {
       half: { x: boundaryHalfThickness, y: boundaryHalfHeight, z: WORLD_HALF_SIZE },
-      position: { x: WORLD_HALF_SIZE, y: boundaryY, z: 0 },
+      position: { x: WORLD_MAX_COORD, y: boundaryY, z: WORLD_CENTER_OFFSET },
     },
     {
       half: { x: boundaryHalfThickness, y: boundaryHalfHeight, z: WORLD_HALF_SIZE },
-      position: { x: -WORLD_HALF_SIZE, y: boundaryY, z: 0 },
+      position: { x: WORLD_MIN_COORD, y: boundaryY, z: WORLD_CENTER_OFFSET },
     },
   ];
   for (const wall of boundaryWalls) {
-    physics.createStaticBox(wall.half, wall.position, {
-      friction: 0.8,
-      restitution: 0.1,
-    });
+    staticBodies.push(
+      physics.createStaticBox(wall.half, wall.position, {
+        friction: 0.8,
+        restitution: 0.1,
+      }),
+    );
   }
 
   // Obstacles: stairs, ramps, walls, and static/dynamic boxes
-  createTestObstacles(scene, physics, ecsWorld, shadowGenerator);
+  createTestObstacles(
+    scene,
+    physics,
+    ecsWorld,
+    shadowGenerator,
+    staticBodies,
+    dynamicEntities,
+  );
 
   // Dynamic falling test cube from Step 1 (press R to re-drop)
   const cubeSize = 1;
@@ -551,6 +592,7 @@ export function createBasicScene(
   );
 
   const testCubeEntity = spawnDynamicPhysicsEntity(ecsWorld, cubeBody, cubeMesh);
+  dynamicEntities.push(testCubeEntity);
 
   const resetTestCube = (): void => {
     const body = ecsWorld.bodies.get(testCubeEntity);
@@ -589,11 +631,52 @@ export function createBasicScene(
     PreviousTransform.qw[testCubeEntity] = initialQuat.w;
   };
 
+  let disposed = false;
+  const dispose = (): void => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+
+    for (const eid of dynamicEntities) {
+      const body = ecsWorld.bodies.get(eid);
+      const mesh = ecsWorld.meshes.get(eid);
+      const deletedBody = ecsWorld.bodies.delete(eid);
+      const deletedMesh = ecsWorld.meshes.delete(eid);
+      if (deletedBody || deletedMesh) {
+        removeEntity(ecsWorld, eid);
+      }
+      if (body && physics.isInitialized && physics.world.getRigidBody(body.handle)) {
+        physics.world.removeRigidBody(body);
+      }
+      if (mesh && !mesh.isDisposed()) {
+        mesh.dispose();
+      }
+    }
+    dynamicEntities.length = 0;
+
+    if (physics.isInitialized) {
+      for (const body of staticBodies) {
+        if (physics.world.getRigidBody(body.handle)) {
+          physics.world.removeRigidBody(body);
+        }
+      }
+    }
+    staticBodies.length = 0;
+
+    if (!groundMesh.isDisposed()) {
+      groundMesh.dispose();
+    }
+    groundMaterial.dispose();
+    cubeMaterial.dispose();
+  };
+
   return {
     testCubeEntity,
     shadowGenerator,
     sunLight,
     hemiLight,
     resetTestCube,
+    dispose,
   };
 }

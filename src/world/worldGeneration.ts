@@ -1,26 +1,45 @@
 /**
- * Deterministic world layout for the expanded city.
+ * Deterministic world layout for the 13 km x 13 km Rabat-inspired open world.
  *
- * The world is a square grid of 100m chunks. Only a 3x3 window is streamed at
- * runtime; the full grid is generated lazily and deterministically from chunk
- * coordinates so revisiting a chunk always produces identical geometry.
+ * The world is a 130 x 130 grid of 100m chunks (16,900 logical chunks). Only a
+ * bounded 3x3 window is streamed at runtime; chunks are generated lazily and
+ * deterministically from chunk coordinates so revisiting a chunk always
+ * yields identical geometry.
  */
 
-export const CHUNK_SIZE = 100;
-export const WORLD_CHUNKS = 13; // 13 x 13 chunks = 1300m x 1300m
-export const WORLD_HALF_SIZE = (WORLD_CHUNKS * CHUNK_SIZE) / 2; // 650m
-export const MIN_CHUNK = -(WORLD_CHUNKS - 1) / 2; // -6
-export const MAX_CHUNK = (WORLD_CHUNKS - 1) / 2; // 6
-export const STREAM_RADIUS = 1; // 3x3 active render/graph window
+import {
+  CHUNK_SIZE,
+  DistrictType,
+  MAX_CHUNK,
+  MIN_CHUNK,
+  STREAM_RADIUS,
+  TOTAL_LOGICAL_CHUNKS,
+  WORLD_CENTER_OFFSET,
+  WORLD_CHUNKS,
+  WORLD_HALF_SIZE,
+  WORLD_MAX_COORD,
+  WORLD_MIN_COORD,
+  WORLD_SIZE,
+  getRabatZoneForChunk,
+  isWithinWorldBounds,
+} from './rabatGeo.ts';
 
-export const DistrictType = {
-  Downtown: 'Downtown',
-  Residential: 'Residential',
-  Industrial: 'Industrial',
-  Parks: 'Parks',
-} as const;
-
-export type DistrictType = (typeof DistrictType)[keyof typeof DistrictType];
+export {
+  CHUNK_SIZE,
+  DistrictType,
+  MAX_CHUNK,
+  MIN_CHUNK,
+  STREAM_RADIUS,
+  TOTAL_LOGICAL_CHUNKS,
+  WORLD_CENTER_OFFSET,
+  WORLD_CHUNKS,
+  WORLD_HALF_SIZE,
+  WORLD_MAX_COORD,
+  WORLD_MIN_COORD,
+  WORLD_SIZE,
+  getRabatZoneForChunk,
+  isWithinWorldBounds,
+};
 
 export interface WorldBuildingConfig {
   xOffset: number;
@@ -75,24 +94,13 @@ export function clampChunkCoord(value: number): number {
 }
 
 /**
- * Four concentric districts: a 3x3 downtown core, then residential,
- * industrial, and outer parks/suburbs rings.
+ * Maps chunk coordinates onto the Rabat district zoning layout.
  */
 export function getDistrictForChunk(
   chunkX: number,
   chunkZ: number,
 ): DistrictType {
-  const maxCoord = Math.max(Math.abs(chunkX), Math.abs(chunkZ));
-  if (maxCoord <= 1) {
-    return DistrictType.Downtown;
-  }
-  if (maxCoord <= 3) {
-    return DistrictType.Residential;
-  }
-  if (maxCoord <= 5) {
-    return DistrictType.Industrial;
-  }
-  return DistrictType.Parks;
+  return getRabatZoneForChunk(chunkX, chunkZ).districtType;
 }
 
 /**

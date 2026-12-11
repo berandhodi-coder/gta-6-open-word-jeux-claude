@@ -18,6 +18,11 @@ export interface HudState {
   loadedChunks: number;
   timeOfDay: number;
   mission?: MissionHudState | null;
+  trafficInfo?: {
+    vehicleCount: number;
+    pedestrianCount: number;
+    totalEntities: number;
+  };
 }
 
 function formatClock(totalSeconds: number): string {
@@ -40,6 +45,22 @@ export class HudOverlay {
   private readonly fpsLabel: HTMLSpanElement;
   private readonly chunksLabel: HTMLSpanElement;
   private readonly timeLabel: HTMLSpanElement;
+  private readonly trafficLabel: HTMLSpanElement;
+  private lastState: HudState = {
+    stamina: 100,
+    maxStamina: 100,
+    isSprinting: false,
+    isGrounded: true,
+    isAiming: false,
+    isPointerLocked: false,
+    canEnterVehicle: false,
+    isDriving: false,
+    carTelemetry: null,
+    fps: 0,
+    loadedChunks: 0,
+    timeOfDay: 12,
+    mission: null,
+  };
 
   private readonly staminaContainer: HTMLDivElement;
   private readonly staminaFill: HTMLDivElement;
@@ -114,10 +135,13 @@ export class HudOverlay {
     this.fpsLabel = document.createElement('span');
     this.chunksLabel = document.createElement('span');
     this.timeLabel = document.createElement('span');
+    this.trafficLabel = document.createElement('span');
+    this.trafficLabel.style.display = 'none';
 
     this.statsPanel.appendChild(this.fpsLabel);
     this.statsPanel.appendChild(this.chunksLabel);
     this.statsPanel.appendChild(this.timeLabel);
+    this.statsPanel.appendChild(this.trafficLabel);
 
     // Bottom-left stamina bar (shown on foot)
     this.staminaContainer = document.createElement('div');
@@ -299,6 +323,7 @@ export class HudOverlay {
    * Updates HUD elements from current player/camera/vehicle/world state.
    */
   public update(state: HudState): void {
+    this.lastState = state;
     this.updateMissionPanel(state.mission ?? null);
 
     this.pointerHint.textContent = state.isPointerLocked
@@ -312,6 +337,12 @@ export class HudOverlay {
     const hours = Math.floor(state.timeOfDay);
     const minutes = Math.floor((state.timeOfDay - hours) * 60);
     this.timeLabel.textContent = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+    if (state.trafficInfo) {
+      this.trafficLabel.style.display = 'inline';
+      this.trafficLabel.textContent = `AI: ${state.trafficInfo.vehicleCount}c/${state.trafficInfo.pedestrianCount}p`;
+    } else {
+      this.trafficLabel.style.display = 'none';
+    }
 
     if (state.isDriving && state.carTelemetry) {
       this.controlsLine.textContent =
@@ -407,21 +438,7 @@ export class HudOverlay {
    * Gets the current HUD state for external updates (e.g., TrafficAIController).
    */
   public getState(): HudState {
-    return {
-      stamina: 100,
-      maxStamina: 100,
-      isSprinting: false,
-      isGrounded: true,
-      isAiming: false,
-      isPointerLocked: false,
-      canEnterVehicle: false,
-      isDriving: false,
-      carTelemetry: null,
-      fps: 0,
-      loadedChunks: 0,
-      timeOfDay: 12,
-      mission: null,
-    };
+    return { ...this.lastState };
   }
 
   /**

@@ -3,12 +3,15 @@ export interface RoadGraphPoint {
   z: number;
 }
 
+export type RoadProvenance = 'osm-verified' | 'procedural';
+
 export interface RoadNode {
   id: string;
   x: number;
   z: number;
   chunkX: number;
   chunkZ: number;
+  provenance?: RoadProvenance;
 }
 
 export interface RoadEdge {
@@ -17,11 +20,23 @@ export interface RoadEdge {
   toId: string;
   length: number;
   speedLimit: number; // m/s (~13.8 m/s = 50 km/h)
+  width?: number;
+  roadClass?: string;
+  oneway?: boolean;
+  name?: string;
+  provenance?: RoadProvenance;
+}
+
+export interface RoadRenderSegment {
+  edge: RoadEdge;
+  from: RoadNode;
+  to: RoadNode;
 }
 
 /**
  * Spatial road graph representing intersections as nodes and road segments as edges,
- * automatically bridging chunk boundaries for future traffic AI.
+ * supporting both verified OpenStreetMap road topology and procedural outer-grid
+ * fallback across chunk boundaries.
  */
 export class RoadGraph {
   private readonly nodes = new Map<string, RoadNode>();
@@ -32,9 +47,15 @@ export class RoadGraph {
   constructor() {}
 
   /**
-   * Registers road nodes and edges for a newly loaded chunk, connecting to neighboring chunks.
+   * Registers procedural grid road nodes and edges for a newly loaded chunk,
+   * connecting to neighboring procedural chunks.
    */
-  public addChunkRoads(chunkX: number, chunkZ: number, roadCenterX: number, roadCenterZ: number): void {
+  public addChunkRoads(
+    chunkX: number,
+    chunkZ: number,
+    roadCenterX: number,
+    roadCenterZ: number,
+  ): void {
     const chunkKey = `${chunkX},${chunkZ}`;
     if (this.chunkNodes.has(chunkKey)) {
       return; // Already registered
@@ -52,6 +73,7 @@ export class RoadGraph {
         z: roadCenterZ,
         chunkX,
         chunkZ,
+        provenance: 'procedural',
       };
       this.nodes.set(centerNodeId, node);
       nodeIds.push(centerNodeId);
@@ -80,6 +102,9 @@ export class RoadGraph {
             toId: neighborCenterId,
             length,
             speedLimit: 14.0, // ~50 km/h
+            width: 14,
+            roadClass: 'procedural',
+            provenance: 'procedural',
           };
           this.edges.set(edgeId, edge);
           edgeIds.push(edgeId);
@@ -90,20 +115,100 @@ export class RoadGraph {
     this.chunkNodes.set(chunkKey, nodeIds);
     this.chunkEdges.set(chunkKey, edgeIds);
 
-    console.log(`[Diagnostic] RoadGraph: Added chunk ${chunkKey}. Graph now has ${this.nodes.size} nodes, ${this.edges.size} edges`);
+    console.log(
+      `[Diagnostic] RoadGraph: Added chunk ${chunkKey}. Graph now has ${this.nodes.size} nodes, ${this.edges.size} edges`,
+    );
   }
 
   /**
-   * Safely removes nodes and edges associated with an unloading chunk.
-   * Every edge incident to the removed center node is deleted, regardless of
-   * which chunk originally registered it, so no edge can point at a missing node.
+   * Registers verified OSM nodes belonging to `chunkX, chunkZ` and activates any
+   * edges whose both endpoints are currently present in the graph.
+   */
+  public addVerifiedChunkRoads(
+    chunkX: number,
+    chunkZ: number,
+    ownedNodes: ReadonlyArray<RoadNode>,
+    candidateEdges: ReadonlyArray<RoadEdge>,
+  ): void {
+    const chunkKey = `${chunkX},${chunkZ}`;
+    if (this.chunkNodes.has(chunkKey)) {
+      return;
+    }
+
+    const nodeIds: string[] = [];
+    const edgeIds: string[] = [];
+
+    for (const node of ownedNodes) {
+      if (!this.nodes.has(node.id)) {
+        this.nodes.set(node.id, {
+          id: node.id,
+          x: node.x,
+          z: node.z,
+          chunkX,
+          chunkZ,
+          provenance: node.provenance ?? 'osm-verified',
+        });
+        nodeIds.push(node.id);
+      }
+    }
+
+    this.chunkNodes.set(chunkKey, nodeIds);
+    this.chunkEdges.set(chunkKey, edgeIds);
+
+    for (const edge of candidateEdges) {
+      this.addEdgeIfConnected(chunkX, chunkZ, {
+        ...edge,
+        provenance: edge.provenance ?? 'osm-verified',
+      });
+    }
+
+    console.log(
+      `[Diagnostic] RoadGraph: Added verified OSM chunk ${chunkKey} (${nodeIds.length} nodes). Graph now has ${this.nodes.size} nodes, ${this.edges.size} edges`,
+    );
+  }
+
+  /**
+   * Adds an edge owned by `chunkX, chunkZ` only if both endpoints are currently
+   * resident in the graph and no duplicate edge exists.
+   */
+  public addEdgeIfConnected(
+    chunkX: number,
+    chunkZ: number,
+    edge: RoadEdge,
+  ): boolean {
+    if (
+      edge.fromId === edge.toId ||
+      this.edges.has(edge.id) ||
+      !this.nodes.has(edge.fromId) ||
+      !this.nodes.has(edge.toId)
+    ) {
+      return false;
+    }
+
+    this.edges.set(edge.id, { ...edge });
+    const chunkKey = `${chunkX},${chunkZ}`;
+    let edgeIds = this.chunkEdges.get(chunkKey);
+    if (!edgeIds) {
+      edgeIds = [];
+      this.chunkEdges.set(chunkKey, edgeIds);
+    }
+    edgeIds.push(edge.id);
+    return true;
+  }
+
+  /**
+   * Safely removes all nodes owned by an unloading chunk and every incident edge,
+   * regardless of which chunk originally registered that edge.
    */
   public removeChunkRoads(chunkX: number, chunkZ: number): void {
     const chunkKey = `${chunkX},${chunkZ}`;
-    const centerNodeId = `node_${chunkX}_${chunkZ}_center`;
+    const nodeIds = this.chunkNodes.get(chunkKey);
+    const removedSet = new Set<string>(
+      nodeIds && nodeIds.length > 0 ? nodeIds : [`node_${chunkX}_${chunkZ}_center`],
+    );
 
     for (const [edgeId, edge] of this.edges) {
-      if (edge.fromId === centerNodeId || edge.toId === centerNodeId) {
+      if (removedSet.has(edge.fromId) || removedSet.has(edge.toId)) {
         this.edges.delete(edgeId);
         for (const edgeIds of this.chunkEdges.values()) {
           const index = edgeIds.indexOf(edgeId);
@@ -114,7 +219,6 @@ export class RoadGraph {
       }
     }
 
-    const nodeIds = this.chunkNodes.get(chunkKey);
     if (nodeIds) {
       for (const id of nodeIds) {
         this.nodes.delete(id);
@@ -150,7 +254,6 @@ export class RoadGraph {
 
   /**
    * Returns a road node by its id, or null if the node is not in the graph.
-   * Needed so traffic AI can resolve edge endpoints without exposing internal maps.
    */
   public getNode(nodeId: string): RoadNode | null {
     return this.nodes.get(nodeId) ?? null;
@@ -175,14 +278,29 @@ export class RoadGraph {
   }
 
   /**
-   * Number of currently registered intersections. Useful for tests and diagnostics.
+   * Returns active connected edges with resolved endpoints for minimap/UI rendering.
+   */
+  public getRenderSegments(): RoadRenderSegment[] {
+    const segments: RoadRenderSegment[] = [];
+    for (const edge of this.edges.values()) {
+      const from = this.nodes.get(edge.fromId);
+      const to = this.nodes.get(edge.toId);
+      if (from && to) {
+        segments.push({ edge, from, to });
+      }
+    }
+    return segments;
+  }
+
+  /**
+   * Number of currently registered intersections.
    */
   public getNodeCount(): number {
     return this.nodes.size;
   }
 
   /**
-   * Number of currently registered road edges. Useful for tests and diagnostics.
+   * Number of currently registered road edges.
    */
   public getEdgeCount(): number {
     return this.edges.size;
