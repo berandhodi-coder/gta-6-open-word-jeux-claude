@@ -9,7 +9,7 @@ import {
   Vector3,
 } from '@babylonjs/core';
 import type RAPIER from '@dimforge/rapier3d-compat';
-import type { EntityId } from 'bitecs';
+import { removeEntity, type EntityId } from 'bitecs';
 import {
   PreviousTransform,
   Transform,
@@ -17,6 +17,7 @@ import {
   type GameWorld,
 } from '../core/ecs.ts';
 import type { InputManager } from '../core/InputManager.ts';
+import { COLLISION_GROUPS, SOLVER_GROUPS } from '../core/PhysicsGroups.ts';
 import type { PhysicsWorld, Vec3Like } from '../core/PhysicsWorld.ts';
 import type { ThirdPersonCamera } from './ThirdPersonCamera.ts';
 
@@ -62,6 +63,11 @@ export class Player {
   public readonly controller: RAPIER.KinematicCharacterController;
   public readonly mesh: Mesh;
 
+  private readonly physics: PhysicsWorld;
+  private readonly ecsWorld: GameWorld;
+  private readonly ownedMaterials: StandardMaterial[] = [];
+  private disposed = false;
+
   private readonly walkSpeed: number;
   private readonly sprintSpeed: number;
   private readonly jumpSpeed: number;
@@ -92,11 +98,13 @@ export class Player {
 
   constructor(
     scene: Scene,
-    private readonly physics: PhysicsWorld,
-    private readonly ecsWorld: GameWorld,
+    physics: PhysicsWorld,
+    ecsWorld: GameWorld,
     shadowGenerator?: ShadowGenerator,
     options: PlayerOptions = {},
   ) {
+    this.physics = physics;
+    this.ecsWorld = ecsWorld;
     this.walkSpeed = options.walkSpeed ?? 5.5;
     this.sprintSpeed = options.sprintSpeed ?? 9.5;
     this.jumpSpeed = options.jumpSpeed ?? 7.8;
@@ -123,11 +131,14 @@ export class Player {
     const colliderDesc = rapier.ColliderDesc.capsule(
       Player.CAPSULE_HALF_HEIGHT,
       Player.CAPSULE_RADIUS,
-    ).setFriction(0.0);
+    )
+      .setFriction(0.0)
+      .setCollisionGroups(COLLISION_GROUPS.PLAYER)
+      .setSolverGroups(SOLVER_GROUPS.PLAYER);
     this.collider = world.createCollider(colliderDesc, this.body);
 
     // Configure Rapier's character controller: auto-step, slope limits, ground snap, dynamic pushing.
-    this.controller = world.createCharacterController(0.02);
+    this.controller = world.createCharacterController(0.04);
     this.controller.setUp({ x: 0, y: 1, z: 0 });
     this.controller.enableAutostep(0.45, 0.25, true);
     this.controller.setMaxSlopeClimbAngle((48 * Math.PI) / 180);
@@ -153,6 +164,7 @@ export class Player {
     bodyMat.diffuseColor = new Color3(0.22, 0.56, 0.92);
     bodyMat.specularColor = new Color3(0.3, 0.35, 0.4);
     this.mesh.material = bodyMat;
+    this.ownedMaterials.push(bodyMat);
 
     const visor = MeshBuilder.CreateBox(
       'playerVisor',
@@ -167,12 +179,17 @@ export class Player {
     visorMat.diffuseColor = new Color3(0.1, 0.14, 0.2);
     visorMat.emissiveColor = new Color3(0.08, 0.22, 0.35);
     visor.material = visorMat;
+    this.ownedMaterials.push(visorMat);
 
     if (shadowGenerator) {
       shadowGenerator.addShadowCaster(this.mesh, true);
     }
 
     this.entityId = spawnKinematicEntity(this.ecsWorld, this.body, this.mesh);
+  }
+
+  public isDisposed(): boolean {
+    return this.disposed;
   }
 
   public get stamina(): number {
@@ -195,6 +212,14 @@ export class Player {
    * Returns current player world position.
    */
   public getPosition(out: Vector3 = new Vector3()): Vector3 {
+    if (this.disposed || !this.body.isValid()) {
+      out.set(
+        Transform.x[this.entityId] ?? 0,
+        Transform.y[this.entityId] ?? 0,
+        Transform.z[this.entityId] ?? 0,
+      );
+      return out;
+    }
     const pos = this.body.translation();
     out.set(pos.x, pos.y, pos.z);
     return out;
@@ -204,6 +229,9 @@ export class Player {
    * Disables character collision and hides the mesh when entering a vehicle.
    */
   public enterVehicle(): void {
+    if (this.disposed) {
+      return;
+    }
     this._inVehicle = true;
     this._isSprinting = false;
     this.verticalVelocity = 0;
@@ -216,6 +244,9 @@ export class Player {
    * Restores character collision and mesh at a safe exit position beside the vehicle.
    */
   public exitVehicle(position: Vec3Like, facingYaw?: number): void {
+    if (this.disposed) {
+      return;
+    }
     this._inVehicle = false;
     this._isGrounded = false;
     this.verticalVelocity = 0;
@@ -258,7 +289,7 @@ export class Player {
    * may run 0 physics steps.
    */
   public captureFrameInput(input: InputManager): void {
-    if (this._inVehicle) {
+    if (this.disposed || this._inVehicle) {
       return;
     }
     if (input.wasKeyPressed('Space')) {
@@ -275,6 +306,9 @@ export class Player {
     input: InputManager,
     camera: ThirdPersonCamera,
   ): void {
+    if (this.disposed) {
+      return;
+    }
     if (this._inVehicle) {
       if (this._stamina < this.maxStamina) {
         this._stamina = Math.min(
@@ -356,9 +390,10 @@ export class Player {
       this.controller.enableSnapToGround(0.3);
     }
 
-    // Apply gravity (keep slight downward bias when grounded for stable floor contact).
+    // Apply gravity while airborne; when grounded, rely on snapToGround rather than
+    // pushing downward past the controller skin offset every tick.
     if (this._isGrounded && this.verticalVelocity <= 0) {
-      this.verticalVelocity = -2.0;
+      this.verticalVelocity = 0;
     } else {
       this.verticalVelocity = Math.max(-45, this.verticalVelocity + this.gravity * dt);
     }
@@ -373,7 +408,7 @@ export class Player {
       this.collider,
       desiredTranslation,
       undefined,
-      undefined,
+      COLLISION_GROUPS.PLAYER,
       (col) => col.handle !== this.collider.handle,
     );
 
@@ -415,7 +450,7 @@ export class Player {
    * Synchronizes the player's bitECS Transform after `physics.step()` completes.
    */
   public syncAfterPhysics(): void {
-    if (this._inVehicle) {
+    if (this.disposed || this._inVehicle) {
       return;
     }
     const pos = this.body.translation();
@@ -444,14 +479,39 @@ export class Player {
   }
 
   /**
-   * Removes Rapier controller/body and Babylon mesh resources.
+   * Idempotently removes Rapier controller/body, ECS entity, and Babylon meshes/materials.
    */
   public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this._inVehicle = false;
+
     if (this.physics.isInitialized) {
       this.physics.world.removeCharacterController(this.controller);
+      if (this.physics.world.getRigidBody(this.body.handle)) {
+        this.physics.world.removeRigidBody(this.body);
+      }
     }
-    this.ecsWorld.bodies.delete(this.entityId);
-    this.ecsWorld.meshes.delete(this.entityId);
-    this.mesh.dispose();
+
+    const deletedBody = this.ecsWorld.bodies.delete(this.entityId);
+    const deletedMesh = this.ecsWorld.meshes.delete(this.entityId);
+    if (deletedBody || deletedMesh) {
+      removeEntity(this.ecsWorld, this.entityId);
+    }
+
+    for (const child of [...this.mesh.getChildMeshes()]) {
+      if (!child.isDisposed()) {
+        child.dispose();
+      }
+    }
+    if (!this.mesh.isDisposed()) {
+      this.mesh.dispose();
+    }
+    for (const mat of this.ownedMaterials) {
+      mat.dispose();
+    }
+    this.ownedMaterials.length = 0;
   }
 }

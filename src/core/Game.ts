@@ -1,4 +1,5 @@
 import { Color3, Engine, Scene, Vector3 } from '@babylonjs/core';
+import type { EntityId } from 'bitecs';
 import { RoadGraph } from '../data/RoadGraph.ts';
 import { Player } from '../player/Player.ts';
 import { ThirdPersonCamera } from '../player/ThirdPersonCamera.ts';
@@ -7,6 +8,7 @@ import { Minimap } from '../ui/Minimap.ts';
 import { Car } from '../vehicles/Car.ts';
 import { createBasicScene, type BasicSceneHandle } from '../world/BasicScene.ts';
 import { ChunkManager } from '../world/ChunkManager.ts';
+import { loadDemAsset, sampleDemElevationAtWorldDetailed } from '../world/demSampler.ts';
 import { WorldTime } from '../world/WorldTime.ts';
 import {
   capturePreviousTransforms,
@@ -17,6 +19,14 @@ import {
 } from './ecs.ts';
 import { InputManager } from './InputManager.ts';
 import { PhysicsWorld } from './PhysicsWorld.ts';
+import { computeFrameTiming } from './frameTiming.ts';
+import { TrafficAIController } from '../ai/TrafficAIController.ts';
+import { createMissionMarker } from '../missions/MissionMarker.ts';
+import { MissionManager } from '../missions/MissionManager.ts';
+
+type VehicleEntryCandidate =
+  | { kind: 'car'; car: Car; distanceSq: number }
+  | { kind: 'ambient'; entityId: EntityId; distanceSq: number };
 
 /**
  * Top-level game coordinator owning the Babylon.js renderer, Rapier physics world,
@@ -42,6 +52,8 @@ export class Game {
   private thirdPersonCamera: ThirdPersonCamera | null = null;
   private hud: HudOverlay | null = null;
   private minimap: Minimap | null = null;
+  private trafficAIController: TrafficAIController | null = null;
+  private missionManager: MissionManager | null = null;
 
   private readonly cars: Car[] = [];
   private activeCar: Car | null = null;
@@ -55,8 +67,12 @@ export class Game {
   private readonly scratchPlayerPos = new Vector3();
   private readonly scratchCarPos = new Vector3();
   private readonly scratchCarForward = new Vector3();
+  private readonly scratchTrafficFocusPos = new Vector3();
 
-  constructor(private readonly canvas: HTMLCanvasElement) {
+  private readonly canvas: HTMLCanvasElement;
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
     this.engine = new Engine(canvas, true, {
       preserveDrawingBuffer: false,
       stencil: true,
@@ -93,23 +109,106 @@ export class Game {
       this.basicScene.shadowGenerator,
       this.roadGraph,
     );
+    let startPos = { x: 0, y: 1.4, z: 10 };
+    const searchParams =
+      typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const demTestMode = searchParams?.get('demTest') === '1';
+    const demWarpParam = demTestMode ? searchParams?.get('demWarp') : null;
+    const demWarpSale = demWarpParam === '1';
+    const demWarpOsm = demWarpParam === 'osm';
+    const osmDemFlag = demWarpOsm || (demTestMode && searchParams?.get('osmDem') === '1');
+
+    if (demTestMode) {
+      await loadDemAsset();
+      this.chunkManager.enableDemTerrain = true;
+      if (osmDemFlag) {
+        this.chunkManager.enableOsmDemTerrain = true;
+      }
+      if (demWarpSale) {
+        const ground = sampleDemElevationAtWorldDetailed(1845, -2200);
+        startPos = {
+          x: 1845,
+          y: ground.valid ? ground.elevationY + 1.5 : 1.4,
+          z: -2200,
+        };
+      } else if (demWarpOsm) {
+        // Left lane of Avenue Sidi Mohammed Ben Abdellah inside (-29, 11), beside carRed
+        const ground = sampleDemElevationAtWorldDetailed(-2916.5, 1105.1);
+        startPos = {
+          x: -2916.5,
+          y: ground.valid ? ground.elevationY + 1.5 : 1.4,
+          z: 1105.1,
+        };
+      }
+    }
+
+    // Ensure spawn chunk ground and road colliders exist before the first physics step.
+    this.chunkManager.update(new Vector3(startPos.x, startPos.y, startPos.z), 0);
+
+    if (demWarpSale) {
+      startPos = {
+        x: 1845,
+        y: this.chunkManager.sampleLoadedGroundY(1845, -2200) + 1.5,
+        z: -2200,
+      };
+    } else if (demWarpOsm) {
+      startPos = {
+        x: -2916.5,
+        y: this.chunkManager.sampleLoadedGroundY(-2916.5, 1105.1) + 1.5,
+        z: 1105.1,
+      };
+    }
 
     this.thirdPersonCamera = new ThirdPersonCamera(
       this.scene,
       this.canvas,
       this.physics,
       this.input,
-      { initialYaw: 0, initialPitch: -0.2 },
+      {
+        initialYaw: demWarpOsm ? Math.atan2(41.27, -58.65) : 0,
+        initialPitch: -0.2,
+      },
     );
+
+    this.trafficAIController = new TrafficAIController(
+      this.scene,
+      this.physics,
+      this.ecsWorld,
+      this.roadGraph,
+      this.basicScene.shadowGenerator,
+      this,
+      (x, z) => this.chunkManager?.sampleLoadedGroundY(x, z) ?? 0,
+    );
+    this.trafficAIController.start();
 
     this.player = new Player(
       this.scene,
       this.physics,
       this.ecsWorld,
       this.basicScene.shadowGenerator,
-      { startPosition: { x: 0, y: 1.4, z: 10 } },
+      { startPosition: startPos },
     );
     this.thirdPersonCamera.setExcludedCollider(this.player.collider);
+
+    if (demTestMode && typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).__rabatDemTest = () =>
+        this.getDemDebugState();
+    }
+
+    const osmRoadYaw = Math.atan2(41.27, -58.65);
+    const carRedPos = demWarpSale
+      ? {
+          x: 1835,
+          y: this.chunkManager.sampleLoadedGroundY(1835, -2197) + 1.0,
+          z: -2197,
+        }
+      : demWarpOsm
+        ? {
+            x: -2913.95,
+            y: this.chunkManager.sampleLoadedGroundY(-2913.95, 1106.96) + 1.0,
+            z: 1106.96,
+          }
+        : { x: -5.5, y: 0.9, z: 13.0 };
 
     // Spawn 2 drivable cars in the test arena
     this.cars.push(
@@ -120,8 +219,8 @@ export class Game {
         this.basicScene.shadowGenerator,
         {
           name: 'carRed',
-          position: { x: -5.5, y: 0.9, z: 13.0 },
-          yaw: Math.PI,
+          position: carRedPos,
+          yaw: demWarpSale ? Math.PI * 0.5 : demWarpOsm ? osmRoadYaw : Math.PI,
           bodyColor: new Color3(0.84, 0.16, 0.16),
         },
       ),
@@ -140,6 +239,8 @@ export class Game {
     );
 
     this.hud = new HudOverlay();
+    this.missionManager = new MissionManager(createMissionMarker(this.scene));
+    this.missionManager.start();
     this.minimap = new Minimap(
       this.roadGraph,
       () => this.thirdPersonCamera?.getYaw() ?? 0,
@@ -150,6 +251,7 @@ export class Game {
             ? this.player.getPosition()
             : new Vector3(),
       () => this.cars,
+      () => this.missionManager?.getTarget() ?? null,
     );
 
     window.addEventListener('resize', this.handleResize);
@@ -157,6 +259,24 @@ export class Game {
     this.running = true;
     this.lastTimestampMs = performance.now();
     this.engine.runRenderLoop(this.tick);
+  }
+
+  public getDemDebugState(): Record<string, unknown> {
+    const pos = this.player?.getPosition();
+    const diag = this.chunkManager?.getDemDiagnostics() ?? null;
+    const demMeshes = this.scene.meshes
+      .filter((m) => m.name.startsWith('demTerrain_'))
+      .map((m) => m.name);
+    const osmRoadMeshes = this.scene.meshes
+      .filter((m) => m.name.startsWith('osmRoad_'))
+      .map((m) => m.name);
+    return {
+      demDiagnostics: diag,
+      demMeshes,
+      osmRoadMeshes,
+      playerPosition: pos ? { x: pos.x, y: pos.y, z: pos.z } : null,
+      playerGrounded: this.player?.isGrounded ?? false,
+    };
   }
 
   /**
@@ -170,11 +290,18 @@ export class Game {
     this.running = false;
     this.disposed = true;
 
+    if (typeof window !== 'undefined') {
+      delete (window as unknown as Record<string, unknown>).__rabatDemTest;
+    }
+
     this.engine.stopRenderLoop(this.tick);
     window.removeEventListener('resize', this.handleResize);
 
     this.minimap?.dispose();
     this.minimap = null;
+
+    this.missionManager?.dispose();
+    this.missionManager = null;
 
     this.hud?.dispose();
     this.hud = null;
@@ -182,7 +309,10 @@ export class Game {
     this.thirdPersonCamera?.dispose();
     this.thirdPersonCamera = null;
 
-    for (const car of this.cars) {
+    this.trafficAIController?.dispose();
+    this.trafficAIController = null;
+
+    for (const car of [...this.cars]) {
       car.dispose();
     }
     this.cars.length = 0;
@@ -196,6 +326,9 @@ export class Game {
 
     this.roadGraph?.dispose();
     this.roadGraph = null;
+
+    this.basicScene?.dispose();
+    this.basicScene = null;
 
     this.input.detach();
     this.scene.dispose();
@@ -219,9 +352,10 @@ export class Game {
     // Buffer edge-triggered frame inputs before fixed steps so high-FPS frames never drop taps.
     this.player?.captureFrameInput(this.input);
 
-    // Clamp frame delta to prevent spiral of death after tab switches or hitches.
-    const frameDt = Math.min(Math.max(rawDt, 0), Game.MAX_FRAME_DT);
-    this.accumulator += frameDt;
+    // Physics stays clamped for stability; mission timers use the unclamped
+    // wall-clock delta so low FPS or long hitches do not slow them down.
+    const timing = computeFrameTiming(rawDt, Game.MAX_FRAME_DT);
+    this.accumulator += timing.simulationDt;
 
     while (this.accumulator >= Game.FIXED_TIMESTEP) {
       this.fixedUpdate(Game.FIXED_TIMESTEP);
@@ -229,7 +363,7 @@ export class Game {
     }
 
     const alpha = this.accumulator / Game.FIXED_TIMESTEP;
-    this.update(frameDt, alpha);
+    this.update(timing.simulationDt, alpha, timing.missionDt);
 
     this.scene.render();
     this.input.endFrame();
@@ -249,6 +383,16 @@ export class Game {
       car.fixedUpdate(dt, this.input);
     }
 
+    // Advance traffic AI each fixed step using active car or player position as focus anchor.
+    if (this.activeCar) {
+      this.activeCar.getPosition(this.scratchTrafficFocusPos);
+    } else if (this.player) {
+      this.player.getPosition(this.scratchTrafficFocusPos);
+    } else {
+      this.scratchTrafficFocusPos.set(0, 0, 0);
+    }
+    this.trafficAIController?.update(dt, this.scratchTrafficFocusPos);
+
     this.worldTime?.update(dt);
     this.physics.step(dt);
     syncPhysicsToEcs(this.ecsWorld);
@@ -258,18 +402,36 @@ export class Game {
   /**
    * Variable-rate frame update for vehicle enter/exit, interpolated transforms, camera, and HUD.
    */
-  private update(dt: number, alpha: number): void {
+  private update(dt: number, alpha: number, missionDt: number): void {
     if (this.input.wasKeyPressed('KeyR') && this.basicScene) {
       this.basicScene.resetTestCube();
     }
 
-    const nearbyCar = this.activeCar ? null : this.findNearestCarInRange();
+    const nearbyVehicle = this.activeCar ? null : this.findNearestVehicleCandidate();
 
     if (this.input.wasKeyPressed('KeyF')) {
       if (this.activeCar) {
         this.exitActiveCar();
-      } else if (nearbyCar) {
-        this.enterCar(nearbyCar);
+      } else if (nearbyVehicle) {
+        this.enterVehicleCandidate(nearbyVehicle);
+      }
+    }
+
+    if (this.input.wasKeyPressed('KeyM')) {
+      this.missionManager?.restartOrAdvance();
+    }
+
+    if (this.missionManager) {
+      const focusPos = this.activeCar
+        ? this.activeCar.getInterpolatedPosition(alpha)
+        : this.player?.getInterpolatedPosition(alpha);
+      if (focusPos) {
+        // Timed missions follow real elapsed time; tab suspension counts as
+        // elapsed time rather than pausing the mission clock.
+        this.missionManager.update(missionDt, {
+          playerPosition: { x: focusPos.x, y: focusPos.y, z: focusPos.z },
+          isDriving: this.activeCar !== null,
+        });
       }
     }
 
@@ -294,7 +456,7 @@ export class Game {
           telemetry.forwardSpeedMs,
         );
 
-        this.hud?.update({
+        const baseHudState = {
           stamina: this.player.stamina,
           maxStamina: this.player.maxStamina,
           isSprinting: false,
@@ -307,43 +469,58 @@ export class Game {
           fps: this.engine.getFps(),
           loadedChunks: this.chunkManager?.getLoadedChunkCount() ?? 0,
           timeOfDay: this.worldTime?.getTimeOfDay ?? 12,
-        });
+          mission: this.missionManager?.getHudState() ?? null,
+        };
+        this.hud?.update(
+          this.trafficAIController
+            ? this.trafficAIController.updateHUD(baseHudState)
+            : baseHudState,
+        );
       } else {
         const playerPos = this.player.getInterpolatedPosition(alpha);
         this.chunkManager?.update(playerPos, dt);
         this.thirdPersonCamera.update(dt, playerPos);
 
-        this.hud?.update({
+        const baseHudState = {
           stamina: this.player.stamina,
           maxStamina: this.player.maxStamina,
           isSprinting: this.player.isSprinting,
           isGrounded: this.player.isGrounded,
           isAiming: this.thirdPersonCamera.isAiming,
           isPointerLocked: this.input.isPointerLocked,
-          canEnterVehicle: nearbyCar !== null,
+          canEnterVehicle: nearbyVehicle !== null,
           isDriving: false,
           carTelemetry: null,
           fps: this.engine.getFps(),
           loadedChunks: this.chunkManager?.getLoadedChunkCount() ?? 0,
           timeOfDay: this.worldTime?.getTimeOfDay ?? 12,
-        });
+          mission: this.missionManager?.getHudState() ?? null,
+        };
+        this.hud?.update(
+          this.trafficAIController
+            ? this.trafficAIController.updateHUD(baseHudState)
+            : baseHudState,
+        );
       }
     }
   }
 
   /**
-   * Finds the closest vehicle within interaction radius of the on-foot player.
+   * Finds the closest eligible drivable or ambient vehicle within interaction radius of the on-foot player.
    */
-  private findNearestCarInRange(): Car | null {
-    if (!this.player) {
+  private findNearestVehicleCandidate(): VehicleEntryCandidate | null {
+    if (!this.player || this.player.isDisposed() || this.player.isInVehicle) {
       return null;
     }
 
     this.player.getPosition(this.scratchPlayerPos);
-    let closestCar: Car | null = null;
+    let closest: VehicleEntryCandidate | null = null;
     let closestDistSq = Game.ENTER_VEHICLE_RADIUS * Game.ENTER_VEHICLE_RADIUS;
 
     for (const car of this.cars) {
+      if (car.isDisposed() || car.isOccupied) {
+        continue;
+      }
       car.getPosition(this.scratchCarPos);
       const dx = this.scratchCarPos.x - this.scratchPlayerPos.x;
       const dy = this.scratchCarPos.y - this.scratchPlayerPos.y;
@@ -352,15 +529,60 @@ export class Game {
 
       if (distSq <= closestDistSq) {
         closestDistSq = distSq;
-        closestCar = car;
+        closest = { kind: 'car', car, distanceSq: distSq };
       }
     }
 
-    return closestCar;
+    const ambientCandidate = this.trafficAIController?.findNearestVehicleInRange(
+      this.scratchPlayerPos,
+      Game.ENTER_VEHICLE_RADIUS,
+    );
+    if (ambientCandidate && ambientCandidate.distanceSq <= closestDistSq) {
+      closest = {
+        kind: 'ambient',
+        entityId: ambientCandidate.entityId,
+        distanceSq: ambientCandidate.distanceSq,
+      };
+    }
+
+    return closest;
+  }
+
+  private enterVehicleCandidate(candidate: VehicleEntryCandidate): void {
+    if (
+      !this.player ||
+      this.player.isDisposed() ||
+      this.player.isInVehicle ||
+      this.activeCar
+    ) {
+      return;
+    }
+
+    if (candidate.kind === 'car') {
+      if (candidate.car.isDisposed() || candidate.car.isOccupied) {
+        return;
+      }
+      this.enterCar(candidate.car);
+      return;
+    }
+
+    const ambientHandle = this.trafficAIController?.promoteVehicle(candidate.entityId);
+    if (!ambientHandle) {
+      return;
+    }
+
+    const promotedCar = Car.fromAmbientVehicle(
+      this.scene,
+      this.physics,
+      this.ecsWorld,
+      ambientHandle,
+    );
+    this.cars.push(promotedCar);
+    this.enterCar(promotedCar);
   }
 
   private enterCar(car: Car): void {
-    if (!this.player || !this.thirdPersonCamera) {
+    if (!this.player || !this.thirdPersonCamera || car.isDisposed()) {
       return;
     }
 
@@ -376,19 +598,40 @@ export class Game {
       return;
     }
 
-    const exitPos = this.activeCar.getSafeExitPosition();
-    this.activeCar.getForwardXZ(this.scratchCarForward);
+    const exitedCar = this.activeCar;
+    const exitPos = exitedCar.getSafeExitPosition();
+    exitedCar.getForwardXZ(this.scratchCarForward);
     const facingYaw = Math.atan2(
       -this.scratchCarForward.x,
       -this.scratchCarForward.z,
     );
 
-    this.activeCar.setOccupied(false);
+    exitedCar.setOccupied(false);
     this.activeCar = null;
 
     this.player.exitVehicle(exitPos, facingYaw);
     this.thirdPersonCamera.setDrivingMode(false);
     this.thirdPersonCamera.setExcludedCollider(this.player.collider);
+
+    if (exitedCar.isPromotedFromAmbient && this.trafficAIController) {
+      const pos = exitedCar.getPosition(this.scratchCarPos);
+      exitedCar.getForwardXZ(this.scratchCarForward);
+      const yaw = Math.atan2(this.scratchCarForward.x, this.scratchCarForward.z);
+
+      const groundY = this.chunkManager?.sampleLoadedGroundY(pos.x, pos.z) ?? 0;
+      if (
+        exitedCar.canSafelyReturnToAmbient(4.5, groundY) &&
+        this.trafficAIController.canReturnVehicle(pos, yaw)
+      ) {
+        const handle = exitedCar.releaseForAmbientReturn();
+        if (handle && this.trafficAIController.returnPromotedVehicle(handle, pos, yaw)) {
+          const idx = this.cars.indexOf(exitedCar);
+          if (idx !== -1) {
+            this.cars.splice(idx, 1);
+          }
+        }
+      }
+    }
   }
 
   private readonly handleResize = (): void => {
