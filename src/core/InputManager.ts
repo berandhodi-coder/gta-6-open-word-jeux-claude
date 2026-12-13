@@ -158,7 +158,16 @@ export class InputManager {
    */
   public requestPointerLock(): void {
     if (this.targetElement && document.pointerLockElement !== this.targetElement) {
-      this.targetElement.requestPointerLock();
+      try {
+        const result = this.targetElement.requestPointerLock() as unknown as Promise<void> | undefined;
+        if (result && typeof result.catch === 'function') {
+          result.catch(() => {
+            // Pointer lock may be blocked in sandboxed iframe environments.
+          });
+        }
+      } catch {
+        // Ignore synchronous pointer lock errors.
+      }
     }
   }
 
@@ -167,7 +176,11 @@ export class InputManager {
    */
   public exitPointerLock(): void {
     if (document.pointerLockElement) {
-      document.exitPointerLock();
+      try {
+        document.exitPointerLock();
+      } catch {
+        // Ignore pointer lock exit errors.
+      }
     }
   }
 

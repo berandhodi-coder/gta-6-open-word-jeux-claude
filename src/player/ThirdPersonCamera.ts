@@ -1,6 +1,7 @@
 import { FreeCamera, Scene, Vector3 } from '@babylonjs/core';
 import type RAPIER from '@dimforge/rapier3d-compat';
 import type { InputManager } from '../core/InputManager.ts';
+import { COLLISION_GROUPS } from '../core/PhysicsGroups.ts';
 import type { PhysicsWorld } from '../core/PhysicsWorld.ts';
 
 /**
@@ -55,6 +56,11 @@ export class ThirdPersonCamera {
   private readonly vehiclePivotHeightOffset = 1.1;
 
   private excludeCollider: RAPIER.Collider | null = null;
+  private disposed = false;
+
+  private readonly canvas: HTMLCanvasElement;
+  private readonly physics: PhysicsWorld;
+  private readonly input: InputManager;
 
   // Scratch vectors to avoid per-frame allocations
   private readonly armOrigin = new Vector3();
@@ -68,11 +74,15 @@ export class ThirdPersonCamera {
 
   constructor(
     scene: Scene,
-    private readonly canvas: HTMLCanvasElement,
-    private readonly physics: PhysicsWorld,
-    private readonly input: InputManager,
+    canvas: HTMLCanvasElement,
+    physics: PhysicsWorld,
+    input: InputManager,
     options: ThirdPersonCameraOptions = {},
   ) {
+    this.canvas = canvas;
+    this.physics = physics;
+    this.input = input;
+
     this.hipDistance = options.hipDistance ?? 5.2;
     this.aimDistance = options.aimDistance ?? 2.2;
     this.hipFov = options.hipFov ?? 0.85;
@@ -106,7 +116,7 @@ export class ThirdPersonCamera {
   /**
    * Registers the active target collider so spring-arm raycasts ignore it.
    */
-  public setExcludedCollider(collider: RAPIER.Collider): void {
+  public setExcludedCollider(collider: RAPIER.Collider | null): void {
     this.excludeCollider = collider;
   }
 
@@ -258,7 +268,7 @@ export class ThirdPersonCamera {
     const desiredLen = this.rayVec.length();
 
     let unobstructedLen = desiredLen;
-    if (desiredLen > 0.001) {
+    if (desiredLen > 0.001 && this.physics.isInitialized) {
       this.rayDir.copyFrom(this.rayVec).scaleInPlace(1 / desiredLen);
       const rapier = this.physics.rapier;
       const ray = new rapier.Ray(
@@ -271,7 +281,7 @@ export class ThirdPersonCamera {
         desiredLen,
         true,
         undefined,
-        undefined,
+        COLLISION_GROUPS.CAMERA_RAY,
         this.excludeCollider ?? undefined,
       );
 
@@ -307,15 +317,20 @@ export class ThirdPersonCamera {
   }
 
   /**
-   * Cleans up DOM listeners and disposes the Babylon camera.
+   * Idempotently cleans up DOM listeners and disposes the Babylon camera.
    */
   public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.excludeCollider = null;
     this.canvas.removeEventListener('mousedown', this.handleCanvasMouseDown);
     this.camera.dispose();
   }
 
   private readonly handleCanvasMouseDown = (): void => {
-    if (!this.input.isPointerLocked) {
+    if (!this.disposed && !this.input.isPointerLocked) {
       this.input.requestPointerLock();
     }
   };

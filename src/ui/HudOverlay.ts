@@ -1,7 +1,8 @@
 import type { CarTelemetry } from '../vehicles/Car.ts';
+import type { MissionHudState } from '../missions/MissionTypes.ts';
 
 /**
- * Snapshot of player, camera, vehicle, and world state rendered by the HUD.
+ * Snapshot of player, camera, vehicle, world, and mission state rendered by the HUD.
  */
 export interface HudState {
   stamina: number;
@@ -16,6 +17,19 @@ export interface HudState {
   fps: number;
   loadedChunks: number;
   timeOfDay: number;
+  mission?: MissionHudState | null;
+  trafficInfo?: {
+    vehicleCount: number;
+    pedestrianCount: number;
+    totalEntities: number;
+  };
+}
+
+function formatClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.ceil(totalSeconds));
+  const minutes = Math.floor(safe / 60);
+  const seconds = safe % 60;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
 /**
@@ -31,6 +45,22 @@ export class HudOverlay {
   private readonly fpsLabel: HTMLSpanElement;
   private readonly chunksLabel: HTMLSpanElement;
   private readonly timeLabel: HTMLSpanElement;
+  private readonly trafficLabel: HTMLSpanElement;
+  private lastState: HudState = {
+    stamina: 100,
+    maxStamina: 100,
+    isSprinting: false,
+    isGrounded: true,
+    isAiming: false,
+    isPointerLocked: false,
+    canEnterVehicle: false,
+    isDriving: false,
+    carTelemetry: null,
+    fps: 0,
+    loadedChunks: 0,
+    timeOfDay: 12,
+    mission: null,
+  };
 
   private readonly staminaContainer: HTMLDivElement;
   private readonly staminaFill: HTMLDivElement;
@@ -42,6 +72,12 @@ export class HudOverlay {
   private readonly speedoContainer: HTMLDivElement;
   private readonly speedValue: HTMLSpanElement;
   private readonly speedBadge: HTMLSpanElement;
+
+  private readonly missionPanel: HTMLDivElement;
+  private readonly missionTitle: HTMLDivElement;
+  private readonly missionObjective: HTMLDivElement;
+  private readonly missionMeta: HTMLDivElement;
+  private readonly missionFeedback: HTMLDivElement;
 
   constructor() {
     this.root = document.createElement('div');
@@ -75,7 +111,7 @@ export class HudOverlay {
     this.controlsLine = document.createElement('div');
     this.controlsLine.style.color = 'rgba(244, 247, 251, 0.86)';
     this.controlsLine.textContent =
-      'WASD Move · Shift Sprint · Space Jump · RMB Aim · F Enter Car · R Reset Cube';
+      'WASD Move · Shift Sprint · Space Jump · RMB Aim · F Enter Car · M Mission · R Reset Cube';
 
     infoPanel.appendChild(this.pointerHint);
     infoPanel.appendChild(this.controlsLine);
@@ -99,10 +135,13 @@ export class HudOverlay {
     this.fpsLabel = document.createElement('span');
     this.chunksLabel = document.createElement('span');
     this.timeLabel = document.createElement('span');
+    this.trafficLabel = document.createElement('span');
+    this.trafficLabel.style.display = 'none';
 
     this.statsPanel.appendChild(this.fpsLabel);
     this.statsPanel.appendChild(this.chunksLabel);
     this.statsPanel.appendChild(this.timeLabel);
+    this.statsPanel.appendChild(this.trafficLabel);
 
     // Bottom-left stamina bar (shown on foot)
     this.staminaContainer = document.createElement('div');
@@ -226,8 +265,53 @@ export class HudOverlay {
     this.crosshair.style.opacity = '0';
     this.crosshair.style.transition = 'opacity 100ms ease';
 
+    // Top-center mission panel (title, objective, timer, feedback)
+    this.missionPanel = document.createElement('div');
+    this.missionPanel.style.position = 'absolute';
+    this.missionPanel.style.top = '16px';
+    this.missionPanel.style.left = '50%';
+    this.missionPanel.style.transform = 'translateX(-50%)';
+    this.missionPanel.style.minWidth = '280px';
+    this.missionPanel.style.maxWidth = '420px';
+    this.missionPanel.style.padding = '10px 16px';
+    this.missionPanel.style.borderRadius = '10px';
+    this.missionPanel.style.background = 'rgba(12, 16, 23, 0.8)';
+    this.missionPanel.style.backdropFilter = 'blur(6px)';
+    this.missionPanel.style.border = '1px solid rgba(255, 255, 255, 0.14)';
+    this.missionPanel.style.textAlign = 'center';
+    this.missionPanel.style.display = 'none';
+
+    this.missionTitle = document.createElement('div');
+    this.missionTitle.style.fontSize = '15px';
+    this.missionTitle.style.fontWeight = '700';
+    this.missionTitle.style.letterSpacing = '0.03em';
+    this.missionTitle.style.marginBottom = '3px';
+
+    this.missionObjective = document.createElement('div');
+    this.missionObjective.style.fontSize = '12px';
+    this.missionObjective.style.color = 'rgba(244, 247, 251, 0.82)';
+    this.missionObjective.style.marginBottom = '4px';
+
+    this.missionMeta = document.createElement('div');
+    this.missionMeta.style.fontSize = '12px';
+    this.missionMeta.style.fontWeight = '700';
+    this.missionMeta.style.letterSpacing = '0.06em';
+    this.missionMeta.style.color = '#7dd3fc';
+
+    this.missionFeedback = document.createElement('div');
+    this.missionFeedback.style.fontSize = '13px';
+    this.missionFeedback.style.fontWeight = '700';
+    this.missionFeedback.style.marginTop = '4px';
+    this.missionFeedback.style.display = 'none';
+
+    this.missionPanel.appendChild(this.missionTitle);
+    this.missionPanel.appendChild(this.missionObjective);
+    this.missionPanel.appendChild(this.missionMeta);
+    this.missionPanel.appendChild(this.missionFeedback);
+
     this.root.appendChild(infoPanel);
     this.root.appendChild(this.statsPanel);
+    this.root.appendChild(this.missionPanel);
     this.root.appendChild(this.staminaContainer);
     this.root.appendChild(this.speedoContainer);
     this.root.appendChild(this.interactPrompt);
@@ -239,6 +323,9 @@ export class HudOverlay {
    * Updates HUD elements from current player/camera/vehicle/world state.
    */
   public update(state: HudState): void {
+    this.lastState = state;
+    this.updateMissionPanel(state.mission ?? null);
+
     this.pointerHint.textContent = state.isPointerLocked
       ? 'Mouse locked · Move mouse to orbit (ESC to unlock)'
       : 'Click viewport to lock mouse (ESC to unlock)';
@@ -250,10 +337,16 @@ export class HudOverlay {
     const hours = Math.floor(state.timeOfDay);
     const minutes = Math.floor((state.timeOfDay - hours) * 60);
     this.timeLabel.textContent = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+    if (state.trafficInfo) {
+      this.trafficLabel.style.display = 'inline';
+      this.trafficLabel.textContent = `AI: ${state.trafficInfo.vehicleCount}c/${state.trafficInfo.pedestrianCount}p`;
+    } else {
+      this.trafficLabel.style.display = 'none';
+    }
 
     if (state.isDriving && state.carTelemetry) {
       this.controlsLine.textContent =
-        'W/S Accelerate & Brake/Reverse · A/D Steer · Space Handbrake/Drift · F Exit Car · R Reset Cube';
+        'W/S Accelerate & Brake/Reverse · A/D Steer · Space Handbrake/Drift · F Exit Car · M Mission · R Reset Cube';
       this.staminaContainer.style.display = 'none';
       this.interactPrompt.style.display = 'none';
       this.crosshair.style.opacity = '0';
@@ -282,7 +375,7 @@ export class HudOverlay {
     }
 
     this.controlsLine.textContent =
-      'WASD Move · Shift Sprint · Space Jump · RMB Aim · F Enter Car · R Reset Cube';
+      'WASD Move · Shift Sprint · Space Jump · RMB Aim · F Enter Car · M Mission · R Reset Cube';
     this.speedoContainer.style.display = 'none';
     this.staminaContainer.style.display = 'block';
 
@@ -294,6 +387,58 @@ export class HudOverlay {
 
     this.interactPrompt.style.display = state.canEnterVehicle ? 'block' : 'none';
     this.crosshair.style.opacity = state.isAiming ? '1' : '0';
+  }
+
+  private updateMissionPanel(mission: MissionHudState | null): void {
+    if (!mission) {
+      this.missionPanel.style.display = 'none';
+      return;
+    }
+
+    this.missionPanel.style.display = 'block';
+    this.missionTitle.textContent = mission.title;
+
+    let objective = mission.objective;
+    if (mission.checkpointTotal > 0) {
+      const current = Math.min(mission.checkpointIndex + 1, mission.checkpointTotal);
+      objective += ` (${current}/${mission.checkpointTotal})`;
+    }
+    this.missionObjective.textContent = objective;
+
+    const meta: string[] = [];
+    if (mission.status === 'Active') {
+      meta.push('ACTIVE');
+      this.missionMeta.style.color = '#7dd3fc';
+    } else if (mission.status === 'Completed') {
+      meta.push('COMPLETED');
+      this.missionMeta.style.color = '#86efac';
+    } else if (mission.status === 'Failed') {
+      meta.push('FAILED');
+      this.missionMeta.style.color = '#fca5a5';
+    } else {
+      this.missionMeta.style.color = 'rgba(244, 247, 251, 0.6)';
+    }
+
+    if (mission.timeRemainingSec !== null && mission.status === 'Active') {
+      meta.push(`⏱ ${formatClock(mission.timeRemainingSec)}`);
+    }
+    this.missionMeta.textContent = meta.join('  ·  ');
+
+    if (mission.feedback) {
+      this.missionFeedback.style.display = 'block';
+      this.missionFeedback.textContent = mission.feedback;
+      this.missionFeedback.style.color =
+        mission.feedbackKind === 'failed' ? '#fca5a5' : '#86efac';
+    } else {
+      this.missionFeedback.style.display = 'none';
+    }
+  }
+
+  /**
+   * Gets the current HUD state for external updates (e.g., TrafficAIController).
+   */
+  public getState(): HudState {
+    return { ...this.lastState };
   }
 
   /**

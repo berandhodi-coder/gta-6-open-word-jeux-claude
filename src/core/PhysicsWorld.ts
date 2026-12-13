@@ -1,4 +1,5 @@
 import RAPIER from '@dimforge/rapier3d-compat';
+import { COLLISION_GROUPS, SOLVER_GROUPS } from './PhysicsGroups.ts';
 
 /**
  * Simple 3D vector shape compatible with Rapier math types.
@@ -26,6 +27,8 @@ export interface StaticBoxOptions {
   friction?: number;
   restitution?: number;
   rotation?: QuatLike;
+  collisionGroups?: number;
+  solverGroups?: number;
 }
 
 /**
@@ -38,6 +41,8 @@ export interface DynamicBoxOptions {
   linearDamping?: number;
   angularDamping?: number;
   rotation?: QuatLike;
+  collisionGroups?: number;
+  solverGroups?: number;
 }
 
 /**
@@ -46,6 +51,7 @@ export interface DynamicBoxOptions {
  */
 export class PhysicsWorld {
   public readonly fixedTimestep: number;
+  private readonly gravity: Vec3Like;
   private _world: RAPIER.World | null = null;
   private _initialized = false;
 
@@ -55,9 +61,10 @@ export class PhysicsWorld {
    */
   constructor(
     fixedTimestep: number = 1 / 60,
-    private readonly gravity: Vec3Like = { x: 0, y: -9.81, z: 0 },
+    gravity: Vec3Like = { x: 0, y: -9.81, z: 0 },
   ) {
     this.fixedTimestep = fixedTimestep;
+    this.gravity = gravity;
   }
 
   /**
@@ -133,13 +140,83 @@ export class PhysicsWorld {
     }
     const body = world.createRigidBody(bodyDesc);
 
+    const collisionGroups = options.collisionGroups ?? COLLISION_GROUPS.WORLD_STATIC;
+    const solverGroups = options.solverGroups ?? SOLVER_GROUPS.WORLD_STATIC;
     const colliderDesc = RAPIER.ColliderDesc.cuboid(
       halfExtents.x,
       halfExtents.y,
       halfExtents.z,
     )
       .setFriction(options.friction ?? 0.8)
-      .setRestitution(options.restitution ?? 0.1);
+      .setRestitution(options.restitution ?? 0.1)
+      .setCollisionGroups(collisionGroups)
+      .setSolverGroups(solverGroups);
+
+    world.createCollider(colliderDesc, body);
+    return body;
+  }
+
+  /**
+   * Creates a fixed heightfield ground body centered at `position`.
+   */
+  public createStaticHeightfield(
+    nrows: number,
+    ncols: number,
+    heights: Float32Array,
+    scale: Vec3Like,
+    position: Vec3Like = { x: 0, y: 0, z: 0 },
+    options: Pick<StaticBoxOptions, 'friction' | 'restitution' | 'collisionGroups' | 'solverGroups'> = {},
+  ): RAPIER.RigidBody {
+    const world = this.world;
+
+    const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(
+      position.x,
+      position.y,
+      position.z,
+    );
+    const body = world.createRigidBody(bodyDesc);
+
+    const collisionGroups = options.collisionGroups ?? COLLISION_GROUPS.WORLD_STATIC;
+    const solverGroups = options.solverGroups ?? SOLVER_GROUPS.WORLD_STATIC;
+    const colliderDesc = RAPIER.ColliderDesc.heightfield(nrows, ncols, heights, scale)
+      .setFriction(options.friction ?? 0.85)
+      .setRestitution(options.restitution ?? 0.15)
+      .setCollisionGroups(collisionGroups)
+      .setSolverGroups(solverGroups);
+
+    world.createCollider(colliderDesc, body);
+    return body;
+  }
+
+  /**
+   * Creates a fixed triangle-mesh collider (used by sloped terrain-conforming roads)
+   * positioned at `position`.
+   */
+  public createStaticTrimesh(
+    vertices: Float32Array,
+    indices: Uint32Array,
+    position: Vec3Like = { x: 0, y: 0, z: 0 },
+    options: Pick<
+      StaticBoxOptions,
+      'friction' | 'restitution' | 'collisionGroups' | 'solverGroups'
+    > = {},
+  ): RAPIER.RigidBody {
+    const world = this.world;
+
+    const bodyDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(
+      position.x,
+      position.y,
+      position.z,
+    );
+    const body = world.createRigidBody(bodyDesc);
+
+    const collisionGroups = options.collisionGroups ?? COLLISION_GROUPS.WORLD_STATIC;
+    const solverGroups = options.solverGroups ?? SOLVER_GROUPS.WORLD_STATIC;
+    const colliderDesc = RAPIER.ColliderDesc.trimesh(vertices, indices)
+      .setFriction(options.friction ?? 0.85)
+      .setRestitution(options.restitution ?? 0.1)
+      .setCollisionGroups(collisionGroups)
+      .setSolverGroups(solverGroups);
 
     world.createCollider(colliderDesc, body);
     return body;
@@ -166,6 +243,8 @@ export class PhysicsWorld {
 
     const body = world.createRigidBody(bodyDesc);
 
+    const collisionGroups = options.collisionGroups ?? COLLISION_GROUPS.DYNAMIC_PROP;
+    const solverGroups = options.solverGroups ?? SOLVER_GROUPS.DYNAMIC_PROP;
     const colliderDesc = RAPIER.ColliderDesc.cuboid(
       halfExtents.x,
       halfExtents.y,
@@ -173,7 +252,9 @@ export class PhysicsWorld {
     )
       .setDensity(options.density ?? 1.0)
       .setFriction(options.friction ?? 0.6)
-      .setRestitution(options.restitution ?? 0.25);
+      .setRestitution(options.restitution ?? 0.25)
+      .setCollisionGroups(collisionGroups)
+      .setSolverGroups(solverGroups);
 
     world.createCollider(colliderDesc, body);
     return body;

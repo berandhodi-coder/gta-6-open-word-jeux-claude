@@ -11,15 +11,29 @@ import {
   Vector3,
 } from '@babylonjs/core';
 import type RAPIER from '@dimforge/rapier3d-compat';
-import type { EntityId } from 'bitecs';
+import { removeEntity, type EntityId } from 'bitecs';
 import {
   PreviousTransform,
   Transform,
+  promoteKinematicToDynamicEntity,
   spawnDynamicPhysicsEntity,
   type GameWorld,
 } from '../core/ecs.ts';
 import type { InputManager } from '../core/InputManager.ts';
+import { COLLISION_GROUPS, SOLVER_GROUPS } from '../core/PhysicsGroups.ts';
 import type { PhysicsWorld, Vec3Like } from '../core/PhysicsWorld.ts';
+
+/**
+ * Existing ambient AI vehicle runtime resources transferred cleanly into a drivable Car
+ * without duplicating the mesh, rigid body, collider, or bitECS entity.
+ */
+export interface AmbientVehicleHandle {
+  entityId: EntityId;
+  body: RAPIER.RigidBody;
+  collider: RAPIER.Collider;
+  mesh: Mesh;
+  baseSpeed: number;
+}
 
 /**
  * Configuration options for spawning a drivable Car instance.
@@ -29,6 +43,7 @@ export interface CarOptions {
   yaw?: number;
   bodyColor?: Color3;
   name?: string;
+  existingVehicle?: AmbientVehicleHandle;
 }
 
 /**
@@ -74,15 +89,18 @@ export class Car {
   public readonly vehicle: RAPIER.DynamicRayCastVehicleController;
   public readonly chassisMesh: Mesh;
 
-  private readonly wheelHubs: TransformNode[] = [];
-  private readonly wheelConnectionPoints: Vec3Like[] = [
-    { x: 0.92, y: -0.1, z: 1.42 }, // 0: Front-Left (+X is left when +Z is forward)
-    { x: -0.92, y: -0.1, z: 1.42 }, // 1: Front-Right
-    { x: 0.92, y: -0.1, z: -1.42 }, // 2: Rear-Left
-    { x: -0.92, y: -0.1, z: -1.42 }, // 3: Rear-Right
-  ];
+  private readonly physics: PhysicsWorld;
+  private readonly ecsWorld: GameWorld;
+  private readonly ownedMaterials: StandardMaterial[] = [];
+  private readonly _isPromotedFromAmbient: boolean;
+  private readonly ambientBaseSpeed: number;
+  private disposed = false;
+  private controllerActive = true;
 
-  private readonly brakeLightMat: StandardMaterial;
+  private readonly wheelHubs: TransformNode[] = [];
+  private readonly wheelConnectionPoints: Vec3Like[];
+
+  private readonly brakeLightMat: StandardMaterial | null;
   private readonly brakeDimColor = new Color3(0.28, 0.02, 0.02);
   private readonly brakeBrightColor = new Color3(1.0, 0.08, 0.05);
 
@@ -100,23 +118,104 @@ export class Car {
   private readonly chassisQuat = new Quaternion();
   private readonly forwardVec = new Vector3();
   private readonly leftVec = new Vector3();
+  private readonly upVec = new Vector3();
   private readonly interpolatedPos = new Vector3();
   private readonly rotMatrix = new Matrix();
 
   constructor(
     scene: Scene,
-    private readonly physics: PhysicsWorld,
-    private readonly ecsWorld: GameWorld,
+    physics: PhysicsWorld,
+    ecsWorld: GameWorld,
     shadowGenerator?: ShadowGenerator,
     options: CarOptions = {},
   ) {
+    this.physics = physics;
+    this.ecsWorld = ecsWorld;
+
+    const rapier = this.physics.rapier;
+    const world = this.physics.world;
+    const existing = options.existingVehicle;
+
+    if (existing) {
+      if (!existing.body.isValid() || existing.mesh.isDisposed()) {
+        throw new Error('Cannot promote a disposed or invalid ambient vehicle.');
+      }
+      if (this.ecsWorld.bodies.get(existing.entityId) !== existing.body) {
+        throw new Error('Cannot promote an ambient vehicle missing from ECS registry.');
+      }
+
+      this._isPromotedFromAmbient = true;
+      this.ambientBaseSpeed = existing.baseSpeed;
+      this.entityId = existing.entityId;
+      this.chassisBody = existing.body;
+      this.chassisCollider = existing.collider;
+      this.chassisMesh = existing.mesh;
+      this.brakeLightMat = null;
+      this.wheelConnectionPoints = [
+        { x: 0.84, y: -0.1, z: 1.32 },
+        { x: -0.84, y: -0.1, z: 1.32 },
+        { x: 0.84, y: -0.1, z: -1.32 },
+        { x: -0.84, y: -0.1, z: -1.32 },
+      ];
+
+      // Convert kinematic traffic body in-place to dynamic driving physics.
+      const pos = this.chassisBody.translation();
+      if (pos.y < 0.72) {
+        this.chassisBody.setTranslation({ x: pos.x, y: 0.72, z: pos.z }, true);
+      }
+      this.chassisBody.setBodyType(rapier.RigidBodyType.Dynamic, true);
+      this.chassisBody.setLinearDamping(0.04);
+      this.chassisBody.setAngularDamping(0.35);
+      this.chassisBody.enableCcd(true);
+      this.chassisBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
+      this.chassisBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
+      this.chassisBody.resetForces(true);
+      this.chassisBody.resetTorques(true);
+
+      this.chassisCollider.setMass(1200);
+      this.chassisCollider.setFriction(0.25);
+      this.chassisCollider.setRestitution(0.05);
+      this.chassisCollider.setCollisionGroups(COLLISION_GROUPS.PLAYER_VEHICLE);
+      this.chassisCollider.setSolverGroups(SOLVER_GROUPS.PLAYER_VEHICLE);
+      this.chassisBody.recomputeMassPropertiesFromColliders();
+
+      promoteKinematicToDynamicEntity(this.ecsWorld, this.entityId);
+
+      const nextPos = this.chassisBody.translation();
+      const nextRot = this.chassisBody.rotation();
+      Transform.x[this.entityId] = nextPos.x;
+      Transform.y[this.entityId] = nextPos.y;
+      Transform.z[this.entityId] = nextPos.z;
+      Transform.qx[this.entityId] = nextRot.x;
+      Transform.qy[this.entityId] = nextRot.y;
+      Transform.qz[this.entityId] = nextRot.z;
+      Transform.qw[this.entityId] = nextRot.w;
+
+      PreviousTransform.x[this.entityId] = nextPos.x;
+      PreviousTransform.y[this.entityId] = nextPos.y;
+      PreviousTransform.z[this.entityId] = nextPos.z;
+      PreviousTransform.qx[this.entityId] = nextRot.x;
+      PreviousTransform.qy[this.entityId] = nextRot.y;
+      PreviousTransform.qz[this.entityId] = nextRot.z;
+      PreviousTransform.qw[this.entityId] = nextRot.w;
+
+      this.vehicle = this.initVehicleController(world, this.chassisBody);
+      return;
+    }
+
+    this._isPromotedFromAmbient = false;
+    this.ambientBaseSpeed = 12;
+    this.wheelConnectionPoints = [
+      { x: 0.92, y: -0.1, z: 1.42 }, // 0: Front-Left (+X is left when +Z is forward)
+      { x: -0.92, y: -0.1, z: 1.42 }, // 1: Front-Right
+      { x: 0.92, y: -0.1, z: -1.42 }, // 2: Rear-Left
+      { x: -0.92, y: -0.1, z: -1.42 }, // 3: Rear-Right
+    ];
+
     const startPos = options.position ?? { x: 0, y: 1.0, z: 10 };
     const startYaw = options.yaw ?? 0;
     const prefix = options.name ?? 'car';
     const bodyColor = options.bodyColor ?? new Color3(0.82, 0.16, 0.16);
-
-    const rapier = this.physics.rapier;
-    const world = this.physics.world;
 
     const initialQuat = Quaternion.RotationAxis(Vector3.Up(), startYaw);
 
@@ -141,56 +240,38 @@ export class Car {
     )
       .setMass(1200)
       .setFriction(0.25)
-      .setRestitution(0.05);
+      .setRestitution(0.05)
+      .setCollisionGroups(COLLISION_GROUPS.PLAYER_VEHICLE)
+      .setSolverGroups(SOLVER_GROUPS.PLAYER_VEHICLE);
 
     this.chassisCollider = world.createCollider(colliderDesc, this.chassisBody);
-
-    // Initialize Rapier raycast vehicle controller (+Y up, +Z forward, -X right axle).
-    this.vehicle = world.createVehicleController(this.chassisBody);
-    this.vehicle.indexUpAxis = 1;
-    this.vehicle.setIndexForwardAxis = 2;
-
-    for (let i = 0; i < this.wheelConnectionPoints.length; i++) {
-      const pt = this.wheelConnectionPoints[i];
-      this.vehicle.addWheel(
-        pt,
-        { x: 0, y: -1, z: 0 },
-        { x: -1, y: 0, z: 0 },
-        Car.SUSPENSION_REST_LENGTH,
-        Car.WHEEL_RADIUS,
-      );
-      this.vehicle.setWheelSuspensionStiffness(i, 42);
-      this.vehicle.setWheelSuspensionCompression(i, 4.5);
-      this.vehicle.setWheelSuspensionRelaxation(i, 5.4);
-      this.vehicle.setWheelMaxSuspensionTravel(i, 0.28);
-      this.vehicle.setWheelMaxSuspensionForce(i, 38000);
-      this.vehicle.setWheelFrictionSlip(i, i < 2 ? 2.6 : Car.NORMAL_REAR_SLIP);
-      this.vehicle.setWheelSideFrictionStiffness(
-        i,
-        i < 2 ? 1.55 : Car.NORMAL_REAR_SIDE_FRICTION,
-      );
-    }
+    this.vehicle = this.initVehicleController(world, this.chassisBody);
 
     // Build visual car meshes (lower hull, cabin, glass, headlights, brake lights, 4 wheels).
     const bodyMat = new StandardMaterial(`${prefix}_bodyMat`, scene);
     bodyMat.diffuseColor = bodyColor;
     bodyMat.specularColor = new Color3(0.45, 0.45, 0.45);
+    this.ownedMaterials.push(bodyMat);
 
     const glassMat = new StandardMaterial(`${prefix}_glassMat`, scene);
     glassMat.diffuseColor = new Color3(0.1, 0.14, 0.2);
     glassMat.specularColor = new Color3(0.7, 0.8, 0.9);
+    this.ownedMaterials.push(glassMat);
 
     const trimMat = new StandardMaterial(`${prefix}_trimMat`, scene);
     trimMat.diffuseColor = new Color3(0.14, 0.15, 0.18);
     trimMat.specularColor = new Color3(0.1, 0.1, 0.1);
+    this.ownedMaterials.push(trimMat);
 
     const headlightMat = new StandardMaterial(`${prefix}_headlightMat`, scene);
     headlightMat.diffuseColor = new Color3(0.95, 0.95, 0.88);
     headlightMat.emissiveColor = new Color3(0.85, 0.82, 0.65);
+    this.ownedMaterials.push(headlightMat);
 
     this.brakeLightMat = new StandardMaterial(`${prefix}_brakeMat`, scene);
     this.brakeLightMat.diffuseColor = new Color3(0.6, 0.05, 0.05);
     this.brakeLightMat.emissiveColor = this.brakeDimColor.clone();
+    this.ownedMaterials.push(this.brakeLightMat);
 
     this.chassisMesh = MeshBuilder.CreateBox(
       `${prefix}_chassis`,
@@ -272,10 +353,12 @@ export class Car {
     const tireMat = new StandardMaterial(`${prefix}_tireMat`, scene);
     tireMat.diffuseColor = new Color3(0.11, 0.11, 0.13);
     tireMat.specularColor = new Color3(0.08, 0.08, 0.08);
+    this.ownedMaterials.push(tireMat);
 
     const rimMat = new StandardMaterial(`${prefix}_rimMat`, scene);
     rimMat.diffuseColor = new Color3(0.75, 0.78, 0.82);
     rimMat.specularColor = new Color3(0.6, 0.6, 0.6);
+    this.ownedMaterials.push(rimMat);
 
     for (let i = 0; i < this.wheelConnectionPoints.length; i++) {
       const pt = this.wheelConnectionPoints[i];
@@ -337,6 +420,57 @@ export class Car {
     );
   }
 
+  public static fromAmbientVehicle(
+    scene: Scene,
+    physics: PhysicsWorld,
+    ecsWorld: GameWorld,
+    ambientVehicle: AmbientVehicleHandle,
+  ): Car {
+    return new Car(scene, physics, ecsWorld, undefined, {
+      existingVehicle: ambientVehicle,
+    });
+  }
+
+  private initVehicleController(
+    world: RAPIER.World,
+    body: RAPIER.RigidBody,
+  ): RAPIER.DynamicRayCastVehicleController {
+    const vehicle = world.createVehicleController(body);
+    vehicle.indexUpAxis = 1;
+    vehicle.setIndexForwardAxis = 2;
+
+    for (let i = 0; i < this.wheelConnectionPoints.length; i++) {
+      const pt = this.wheelConnectionPoints[i];
+      vehicle.addWheel(
+        pt,
+        { x: 0, y: -1, z: 0 },
+        { x: -1, y: 0, z: 0 },
+        Car.SUSPENSION_REST_LENGTH,
+        Car.WHEEL_RADIUS,
+      );
+      vehicle.setWheelSuspensionStiffness(i, 42);
+      vehicle.setWheelSuspensionCompression(i, 4.5);
+      vehicle.setWheelSuspensionRelaxation(i, 5.4);
+      vehicle.setWheelMaxSuspensionTravel(i, 0.28);
+      vehicle.setWheelMaxSuspensionForce(i, 38000);
+      vehicle.setWheelFrictionSlip(i, i < 2 ? 2.6 : Car.NORMAL_REAR_SLIP);
+      vehicle.setWheelSideFrictionStiffness(
+        i,
+        i < 2 ? 1.55 : Car.NORMAL_REAR_SIDE_FRICTION,
+      );
+    }
+
+    return vehicle;
+  }
+
+  public isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  public get isPromotedFromAmbient(): boolean {
+    return this._isPromotedFromAmbient;
+  }
+
   public get isOccupied(): boolean {
     return this._isOccupied;
   }
@@ -345,6 +479,9 @@ export class Car {
    * Marks whether a driver is currently controlling this vehicle.
    */
   public setOccupied(occupied: boolean): void {
+    if (this.disposed) {
+      return;
+    }
     this._isOccupied = occupied;
     if (occupied) {
       this.chassisBody.wakeUp();
@@ -352,7 +489,7 @@ export class Car {
       this._isBraking = false;
       this._isDrifting = false;
       this._isReversing = false;
-      this.brakeLightMat.emissiveColor.copyFrom(this.brakeDimColor);
+      this.brakeLightMat?.emissiveColor.copyFrom(this.brakeDimColor);
     }
   }
 
@@ -360,6 +497,14 @@ export class Car {
    * Returns current vehicle world position.
    */
   public getPosition(out: Vector3 = new Vector3()): Vector3 {
+    if (this.disposed || !this.chassisBody.isValid()) {
+      out.set(
+        Transform.x[this.entityId] ?? 0,
+        Transform.y[this.entityId] ?? 0,
+        Transform.z[this.entityId] ?? 0,
+      );
+      return out;
+    }
     const pos = this.chassisBody.translation();
     out.set(pos.x, pos.y, pos.z);
     return out;
@@ -404,7 +549,9 @@ export class Car {
   }
 
   /**
-   * Computes a safe world-space exit point next to the driver door (or passenger/roof fallback).
+   * Computes a safe world-space exit point next to the driver door (or passenger/front/rear/roof fallback),
+   * sweeping and overlap-testing the full player capsule shape against static obstacles so exiting near
+   * walls, corners, or buildings never spawns the player inside solid geometry.
    */
   public getSafeExitPosition(): Vec3Like {
     const pos = this.chassisBody.translation();
@@ -412,7 +559,7 @@ export class Car {
     this.chassisQuat.set(rot.x, rot.y, rot.z, rot.w);
     this.chassisQuat.toRotationMatrix(this.rotMatrix);
 
-    // Local +X is the left (driver) door side when +Z is forward.
+    // Local +X is the left (driver) door side; local +Z is forward.
     Vector3.TransformNormalFromFloatsToRef(1, 0, 0, this.rotMatrix, this.leftVec);
     this.leftVec.y = 0;
     if (this.leftVec.lengthSquared() < 0.001) {
@@ -421,59 +568,124 @@ export class Car {
       this.leftVec.normalize();
     }
 
+    Vector3.TransformNormalFromFloatsToRef(0, 0, 1, this.rotMatrix, this.forwardVec);
+    this.forwardVec.y = 0;
+    if (this.forwardVec.lengthSquared() < 0.001) {
+      this.forwardVec.set(0, 0, 1);
+    } else {
+      this.forwardVec.normalize();
+    }
+
     const rapier = this.physics.rapier;
     const world = this.physics.world;
-    const rayOrigin = { x: pos.x, y: pos.y + 0.35, z: pos.z };
-    const doorOffset = 2.05;
+    const capsuleHalfHeight = 0.55;
+    const capsuleRadius = 0.35;
+    const exitCapsule = new rapier.Capsule(capsuleHalfHeight, capsuleRadius);
+    const identityRot = { x: 0, y: 0, z: 0, w: 1 };
 
-    // Try driver door (+leftVec)
-    const leftRay = new rapier.Ray(rayOrigin, {
-      x: this.leftVec.x,
-      y: 0,
-      z: this.leftVec.z,
-    });
-    const leftHit = world.castRay(
-      leftRay,
-      doorOffset + 0.4,
-      true,
-      undefined,
-      undefined,
-      this.chassisCollider,
-    );
-    if (leftHit === null) {
-      return {
-        x: pos.x + this.leftVec.x * doorOffset,
-        y: Math.max(pos.y + 0.65, 1.0),
-        z: pos.z + this.leftVec.z * doorOffset,
-      };
+    const candidates: Array<{ x: number; z: number; checkDoorSweep: boolean }> = [
+      // Primary driver & passenger doors
+      { x: pos.x + this.leftVec.x * 2.05, z: pos.z + this.leftVec.z * 2.05, checkDoorSweep: true },
+      { x: pos.x - this.leftVec.x * 2.05, z: pos.z - this.leftVec.z * 2.05, checkDoorSweep: true },
+      // Wider side clearance in case curb/prop hugs 2.05m
+      { x: pos.x + this.leftVec.x * 2.45, z: pos.z + this.leftVec.z * 2.45, checkDoorSweep: true },
+      { x: pos.x - this.leftVec.x * 2.45, z: pos.z - this.leftVec.z * 2.45, checkDoorSweep: true },
+      // Tighter side clearance when wall sits just outside 2.05m
+      { x: pos.x + this.leftVec.x * 1.72, z: pos.z + this.leftVec.z * 1.72, checkDoorSweep: true },
+      { x: pos.x - this.leftVec.x * 1.72, z: pos.z - this.leftVec.z * 1.72, checkDoorSweep: true },
+      // Rear and front exits if pinned on both flanks
+      { x: pos.x - this.forwardVec.x * 3.1, z: pos.z - this.forwardVec.z * 3.1, checkDoorSweep: true },
+      { x: pos.x + this.forwardVec.x * 3.1, z: pos.z + this.forwardVec.z * 3.1, checkDoorSweep: true },
+      // Diagonal corners
+      {
+        x: pos.x + this.leftVec.x * 1.85 - this.forwardVec.x * 2.1,
+        z: pos.z + this.leftVec.z * 1.85 - this.forwardVec.z * 2.1,
+        checkDoorSweep: true,
+      },
+      {
+        x: pos.x - this.leftVec.x * 1.85 - this.forwardVec.x * 2.1,
+        z: pos.z - this.leftVec.z * 1.85 - this.forwardVec.z * 2.1,
+        checkDoorSweep: true,
+      },
+    ];
+
+    const resolveGroundY = (wx: number, wz: number): number => {
+      const groundRay = new rapier.Ray(
+        { x: wx, y: pos.y + 1.8, z: wz },
+        { x: 0, y: -1, z: 0 },
+      );
+      const groundHit = world.castRay(
+        groundRay,
+        6.0,
+        true,
+        undefined,
+        COLLISION_GROUPS.EXIT_DOOR_RAY,
+        this.chassisCollider,
+      );
+      if (groundHit !== null) {
+        const hitY = pos.y + 1.8 - groundHit.timeOfImpact;
+        if (hitY <= pos.y + 0.6) {
+          return hitY;
+        }
+      }
+      return pos.y - 0.35;
+    };
+
+    for (const cand of candidates) {
+      const groundY = resolveGroundY(cand.x, cand.z);
+      const candY = Math.max(groundY + capsuleHalfHeight + capsuleRadius + 0.08, pos.y + 0.65, 1.0);
+
+      if (cand.checkDoorSweep) {
+        const sweepOrigin = { x: pos.x, y: candY, z: pos.z };
+        const sweepDir = { x: cand.x - pos.x, y: 0, z: cand.z - pos.z };
+        const sweepHit = world.castShape(
+          sweepOrigin,
+          identityRot,
+          sweepDir,
+          exitCapsule,
+          1.0,
+          1.0,
+          true,
+          undefined,
+          COLLISION_GROUPS.EXIT_DOOR_RAY,
+          this.chassisCollider,
+        );
+        if (sweepHit !== null) {
+          continue;
+        }
+      }
+
+      const overlap = world.intersectionWithShape(
+        { x: cand.x, y: candY, z: cand.z },
+        identityRot,
+        exitCapsule,
+        undefined,
+        COLLISION_GROUPS.EXIT_DOOR_RAY,
+        this.chassisCollider,
+      );
+      if (overlap === null) {
+        return { x: cand.x, y: candY, z: cand.z };
+      }
     }
 
-    // Try passenger door (-leftVec)
-    const rightRay = new rapier.Ray(rayOrigin, {
-      x: -this.leftVec.x,
-      y: 0,
-      z: -this.leftVec.z,
-    });
-    const rightHit = world.castRay(
-      rightRay,
-      doorOffset + 0.4,
-      true,
-      undefined,
-      undefined,
-      this.chassisCollider,
-    );
-    if (rightHit === null) {
-      return {
-        x: pos.x - this.leftVec.x * doorOffset,
-        y: Math.max(pos.y + 0.65, 1.0),
-        z: pos.z - this.leftVec.z * doorOffset,
-      };
+    // Elevated roof fallback if surrounded on all sides
+    for (const roofY of [pos.y + 2.25, pos.y + 2.85]) {
+      const overlap = world.intersectionWithShape(
+        { x: pos.x, y: roofY, z: pos.z },
+        identityRot,
+        exitCapsule,
+        undefined,
+        COLLISION_GROUPS.EXIT_DOOR_RAY,
+        this.chassisCollider,
+      );
+      if (overlap === null) {
+        return { x: pos.x, y: roofY, z: pos.z };
+      }
     }
 
-    // Fallback above car roof if pinned on both sides
     return {
       x: pos.x,
-      y: pos.y + 2.2,
+      y: pos.y + 2.4,
       z: pos.z,
     };
   }
@@ -498,6 +710,9 @@ export class Car {
    * speed-sensitive steering, handbrake drift friction tuning, and steps the vehicle controller.
    */
   public fixedUpdate(dt: number, input: InputManager): void {
+    if (this.disposed || !this.controllerActive) {
+      return;
+    }
     const forwardSpeed = this.vehicle.currentVehicleSpeed();
 
     let throttleInput = 0;
@@ -596,9 +811,70 @@ export class Car {
     this.vehicle.updateVehicle(
       dt,
       undefined,
-      undefined,
+      COLLISION_GROUPS.VEHICLE_WHEEL_RAY,
       (col) => col.handle !== this.chassisCollider.handle,
     );
+  }
+
+  /**
+   * Returns true when this promoted vehicle is stopped/slow, upright, and near ground level
+   * so returning it to kinematic ambient AI control will not cause visual snapping.
+   */
+  public canSafelyReturnToAmbient(maxSpeedMs = 4.5, groundY = 0): boolean {
+    if (
+      this.disposed ||
+      !this._isPromotedFromAmbient ||
+      this._isOccupied ||
+      !this.physics.isInitialized ||
+      !this.chassisBody.isValid() ||
+      this.chassisMesh.isDisposed()
+    ) {
+      return false;
+    }
+
+    const forwardSpeed = Math.abs(this.vehicle.currentVehicleSpeed());
+    const lv = this.chassisBody.linvel();
+    const linSpeedSq = lv.x * lv.x + lv.y * lv.y + lv.z * lv.z;
+    if (forwardSpeed > maxSpeedMs || linSpeedSq > (maxSpeedMs + 1.0) * (maxSpeedMs + 1.0)) {
+      return false;
+    }
+
+    const pos = this.chassisBody.translation();
+    if (pos.y < groundY - 0.5 || pos.y > groundY + 2.2) {
+      return false;
+    }
+
+    const rot = this.chassisBody.rotation();
+    this.chassisQuat.set(rot.x, rot.y, rot.z, rot.w);
+    this.chassisQuat.toRotationMatrix(this.rotMatrix);
+    Vector3.TransformNormalFromFloatsToRef(0, 1, 0, this.rotMatrix, this.upVec);
+    return this.upVec.y >= 0.75;
+  }
+
+  /**
+   * Detaches the RayCastVehicleController and hands back the shared entity, body,
+   * collider, and mesh to TrafficAI without disposing or duplicating them.
+   */
+  public releaseForAmbientReturn(): AmbientVehicleHandle | null {
+    if (this.disposed || !this._isPromotedFromAmbient) {
+      return null;
+    }
+
+    this.disposed = true;
+    this._isOccupied = false;
+
+    if (this.physics.isInitialized && this.controllerActive) {
+      this.physics.world.removeVehicleController(this.vehicle);
+    }
+    this.controllerActive = false;
+
+    return {
+      entityId: this.entityId,
+      body: this.chassisBody,
+      collider: this.chassisCollider,
+      mesh: this.chassisMesh,
+      baseSpeed: this.ambientBaseSpeed,
+    };
   }
 
   /**
@@ -606,8 +882,12 @@ export class Car {
    * Called each render frame after chassis interpolation.
    */
   public updateVisuals(): void {
+    if (this.disposed || !this.controllerActive) {
+      return;
+    }
+
     const lit = this._isOccupied && (this._isBraking || this._isReversing);
-    this.brakeLightMat.emissiveColor.copyFrom(
+    this.brakeLightMat?.emissiveColor.copyFrom(
       lit ? this.brakeBrightColor : this.brakeDimColor,
     );
 
@@ -631,14 +911,50 @@ export class Car {
   }
 
   /**
-   * Releases Rapier vehicle controller and Babylon meshes/materials.
+   * Idempotently releases Rapier vehicle controller, rigid body, ECS entity,
+   * Babylon meshes, and owned materials.
    */
   public dispose(): void {
-    if (this.physics.isInitialized) {
-      this.physics.world.removeVehicleController(this.vehicle);
+    if (this.disposed) {
+      return;
     }
-    this.ecsWorld.bodies.delete(this.entityId);
-    this.ecsWorld.meshes.delete(this.entityId);
-    this.chassisMesh.dispose();
+    this.disposed = true;
+    this._isOccupied = false;
+
+    if (this.physics.isInitialized) {
+      if (this.controllerActive) {
+        this.physics.world.removeVehicleController(this.vehicle);
+        this.controllerActive = false;
+      }
+      if (this.physics.world.getRigidBody(this.chassisBody.handle)) {
+        this.physics.world.removeRigidBody(this.chassisBody);
+      }
+    } else {
+      this.controllerActive = false;
+    }
+
+    const deletedBody = this.ecsWorld.bodies.delete(this.entityId);
+    const deletedMesh = this.ecsWorld.meshes.delete(this.entityId);
+    if (deletedBody || deletedMesh) {
+      removeEntity(this.ecsWorld, this.entityId);
+    }
+
+    for (const hub of this.wheelHubs) {
+      hub.dispose(false, false);
+    }
+    this.wheelHubs.length = 0;
+
+    for (const child of [...this.chassisMesh.getChildMeshes()]) {
+      if (!child.isDisposed()) {
+        child.dispose();
+      }
+    }
+    if (!this.chassisMesh.isDisposed()) {
+      this.chassisMesh.dispose();
+    }
+    for (const mat of this.ownedMaterials) {
+      mat.dispose();
+    }
+    this.ownedMaterials.length = 0;
   }
 }
