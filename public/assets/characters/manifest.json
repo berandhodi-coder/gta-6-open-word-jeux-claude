@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-13T01:11:22.849645+00:00",
+  "packs": {
+    "basic": {
+      "id": "basic",
+      "modelUrl": "/assets/characters/basic/x_bot.glb",
+      "clips": {
+        "idle": {
+          "url": "/assets/characters/basic/idle.glb",
+          "clipName": "idle"
+        },
+        "walk": {
+          "url": "/assets/characters/basic/walking.glb",
+          "clipName": "walking"
+        },
+        "run": {
+          "url": "/assets/characters/basic/running.glb",
+          "clipName": "running"
+        },
+        "jump": {
+          "url": "/assets/characters/basic/jump.glb",
+          "clipName": "jump"
+        },
+        "strafeLeft": {
+          "url": "/assets/characters/basic/left_strafe_walking.glb",
+          "clipName": "left strafe walking"
+        },
+        "strafeRight": {
+          "url": "/assets/characters/basic/right_strafe_walking.glb",
+          "clipName": "right strafe walking"
+        },
+        "turnLeft": {
+          "url": "/assets/characters/basic/left_turn_2.glb",
+          "clipName": "left turn (2)"
+        },
+        "turnRight": {
+          "url": "/assets/characters/basic/right_turn_2.glb",
+          "clipName": "right turn (2)"
+        }
+      },
+      "skeletonSignature": [
+        "mixamorig:Head",
+        "mixamorig:HeadTop_End",
+        "mixamorig:Hips",
+        "mixamorig:LeftArm",
+        "mixamorig:LeftFoot",
+        "mixamorig:LeftForeArm",
+        "mixamorig:LeftHand",
+        "mixamorig:LeftHandIndex1",
+        "mixamorig:LeftHandIndex2",
+        "mixamorig:LeftHandIndex3",
+        "mixamorig:LeftHandIndex4",
+        "mixamorig:LeftHandMiddle1",
+        "mixamorig:LeftHandMiddle2",
+        "mixamorig:LeftHandMiddle3",
+        "mixamorig:LeftHandMiddle4",
+        "mixamorig:LeftHandPinky1",
+        "mixamorig:LeftHandPinky2",
+        "mixamorig:LeftHandPinky3",
+        "mixamorig:LeftHandPinky4",
+        "mixamorig:LeftHandRing1",
+        "mixamorig:LeftHandRing2",
+        "mixamorig:LeftHandRing3",
+        "mixamorig:LeftHandRing4",
+        "mixamorig:LeftHandThumb1",
+        "mixamorig:LeftHandThumb2",
+        "mixamorig:LeftHandThumb3",
+        "mixamorig:LeftHandThumb4",
+        "mixamorig:LeftLeg",
+        "mixamorig:LeftShoulder",
+        "mixamorig:LeftToeBase",
+        "mixamorig:LeftToe_End",
+        "mixamorig:LeftUpLeg",
+        "mixamorig:Neck",
+        "mixamorig:RightArm",
+        "mixamorig:RightFoot",
+        "mixamorig:RightForeArm",
+        "mixamorig:RightHand",
+        "mixamorig:RightHandIndex1",
+        "mixamorig:RightHandIndex2",
+        "mixamorig:RightHandIndex3",
+        "mixamorig:RightHandIndex4",
+        "mixamorig:RightHandMiddle1",
+        "mixamorig:RightHandMiddle2",
+        "mixamorig:RightHandMiddle3",
+        "mixamorig:RightHandMiddle4",
+        "mixamorig:RightHandPinky1",
+        "mixamorig:RightHandPinky2",
+        "mixamorig:RightHandPinky3",
+        "mixamorig:RightHandPinky4",
+        "mixamorig:RightHandRing1",
+        "mixamorig:RightHandRing2",
+        "mixamorig:RightHandRing3",
+        "mixamorig:RightHandRing4",
+        "mixamorig:RightHandThumb1",
+        "mixamorig:RightHandThumb2",
+        "mixamorig:RightHandThumb3",
+        "mixamorig:RightHandThumb4",
+        "mixamorig:RightLeg",
+        "mixamorig:RightShoulder",
+        "mixamorig:RightToeBase",
+        "mixamorig:RightToe_End",
+        "mixamorig:RightUpLeg",
+        "mixamorig:Spine",
+        "mixamorig:Spine1",
+        "mixamorig:Spine2"
+      ],
+      "hasDistinctFemaleMesh": false,
+      "sourceNote": "Converted from flat FBX files in . (no zip separation; X Bot.fbx only) (rig=X Bot.fbx, meshes=['Beta_Surface', 'Beta_Joints'])"
+    }
+  }
+}

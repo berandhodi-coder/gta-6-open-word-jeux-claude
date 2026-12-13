@@ -113,7 +113,7 @@ test('ambient vehicle promotes without duplicating mesh, rigid body, collider, o
   );
 
   // Unloading unrelated chunks while driving does not dispose or break the promoted vehicle
-  graph.removeChunkRoads(-1, -1);
+  graph.removeChunkRoads(-2, -2);
   traffic.update(1000, 1 / 60, vehiclePos);
   assert.equal(promotedCar.isDisposed(), false);
   assert.equal(promotedCar.chassisBody.isValid(), true);

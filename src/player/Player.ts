@@ -20,6 +20,16 @@ import type { InputManager } from '../core/InputManager.ts';
 import { COLLISION_GROUPS, SOLVER_GROUPS } from '../core/PhysicsGroups.ts';
 import type { PhysicsWorld, Vec3Like } from '../core/PhysicsWorld.ts';
 import type { ThirdPersonCamera } from './ThirdPersonCamera.ts';
+import {
+  LocomotionAnimator,
+  type LocomotionClipKey,
+  type LocomotionState,
+} from '../animation/LocomotionAnimator.ts';
+import type { CharacterPackId } from '../animation/CharacterPackCatalog.ts';
+import {
+  MixamoCharacterLoader,
+  type LoadedCharacterVisual,
+} from '../animation/MixamoCharacterLoader.ts';
 
 /**
  * Configuration options for the player character controller.
@@ -34,6 +44,9 @@ export interface PlayerOptions {
   staminaDrainPerSec?: number;
   staminaRegenPerSec?: number;
   turnSpeed?: number;
+  characterPackId?: CharacterPackId;
+  characterLoader?: MixamoCharacterLoader;
+  manifestUrl?: string;
 }
 
 /**
@@ -63,9 +76,16 @@ export class Player {
   public readonly controller: RAPIER.KinematicCharacterController;
   public readonly mesh: Mesh;
 
+  private readonly scene: Scene;
   private readonly physics: PhysicsWorld;
   private readonly ecsWorld: GameWorld;
+  private readonly shadowGenerator?: ShadowGenerator;
   private readonly ownedMaterials: StandardMaterial[] = [];
+  private readonly visorMesh: Mesh;
+  private readonly probeCapsule: RAPIER.Capsule;
+  private readonly animator: LocomotionAnimator;
+  private characterVisual: LoadedCharacterVisual | null = null;
+  private ownedCharacterLoader: MixamoCharacterLoader | null = null;
   private disposed = false;
 
   private readonly walkSpeed: number;
@@ -103,8 +123,10 @@ export class Player {
     shadowGenerator?: ShadowGenerator,
     options: PlayerOptions = {},
   ) {
+    this.scene = scene;
     this.physics = physics;
     this.ecsWorld = ecsWorld;
+    this.shadowGenerator = shadowGenerator;
     this.walkSpeed = options.walkSpeed ?? 5.5;
     this.sprintSpeed = options.sprintSpeed ?? 9.5;
     this.jumpSpeed = options.jumpSpeed ?? 7.8;
@@ -115,6 +137,11 @@ export class Player {
     this._stamina = this.maxStamina;
     this.staminaDrainPerSec = options.staminaDrainPerSec ?? 28;
     this.staminaRegenPerSec = options.staminaRegenPerSec ?? 18;
+    this.animator = new LocomotionAnimator({}, {
+      walkReferenceSpeedMs: this.walkSpeed,
+      runReferenceSpeedMs: this.sprintSpeed,
+      strafeReferenceSpeedMs: this.walkSpeed * 0.65,
+    });
 
     const startPos = options.startPosition ?? { x: 0, y: 1.5, z: 6 };
     const rapier = this.physics.rapier;
@@ -136,6 +163,10 @@ export class Player {
       .setCollisionGroups(COLLISION_GROUPS.PLAYER)
       .setSolverGroups(SOLVER_GROUPS.PLAYER);
     this.collider = world.createCollider(colliderDesc, this.body);
+    this.probeCapsule = new rapier.Capsule(
+      Player.CAPSULE_HALF_HEIGHT,
+      Player.CAPSULE_RADIUS,
+    );
 
     // Configure Rapier's character controller: auto-step, slope limits, ground snap, dynamic pushing.
     this.controller = world.createCharacterController(0.04);
@@ -166,19 +197,19 @@ export class Player {
     this.mesh.material = bodyMat;
     this.ownedMaterials.push(bodyMat);
 
-    const visor = MeshBuilder.CreateBox(
+    this.visorMesh = MeshBuilder.CreateBox(
       'playerVisor',
       { width: 0.38, height: 0.13, depth: 0.18 },
       scene,
     );
     // Local -Z is forward when facingYaw === 0 in right-handed Y-up space.
-    visor.position.set(0, 0.48, -0.31);
-    visor.parent = this.mesh;
+    this.visorMesh.position.set(0, 0.48, -0.31);
+    this.visorMesh.parent = this.mesh;
 
     const visorMat = new StandardMaterial('playerVisorMat', scene);
     visorMat.diffuseColor = new Color3(0.1, 0.14, 0.2);
     visorMat.emissiveColor = new Color3(0.08, 0.22, 0.35);
-    visor.material = visorMat;
+    this.visorMesh.material = visorMat;
     this.ownedMaterials.push(visorMat);
 
     if (shadowGenerator) {
@@ -186,6 +217,14 @@ export class Player {
     }
 
     this.entityId = spawnKinematicEntity(this.ecsWorld, this.body, this.mesh);
+
+    if (options.characterLoader) {
+      void this.loadCharacterVisual(
+        options.characterLoader,
+        options.characterPackId ?? 'basic',
+        options.manifestUrl,
+      );
+    }
   }
 
   public isDisposed(): boolean {
@@ -225,6 +264,63 @@ export class Player {
     return out;
   }
 
+  public getAnimationState(): LocomotionState {
+    return this.animator.getState();
+  }
+
+  public getActiveAnimationClip(): LocomotionClipKey | null {
+    return this.animator.getActiveClipKey();
+  }
+
+  public hasLoadedCharacterVisual(): boolean {
+    return this.characterVisual !== null;
+  }
+
+  /**
+   * Asynchronously attaches a rigged Mixamo GLB character & animation clips when available.
+   * Keeps the existing capsule mesh and Rapier collider completely intact if assets are absent.
+   */
+  public async loadCharacterVisual(
+    loader?: MixamoCharacterLoader,
+    packId: CharacterPackId = 'basic',
+    manifestUrl?: string,
+  ): Promise<boolean> {
+    if (this.disposed) {
+      return false;
+    }
+
+    const activeLoader =
+      loader ??
+      this.ownedCharacterLoader ??
+      (this.ownedCharacterLoader = new MixamoCharacterLoader(this.scene));
+
+    const visual = await activeLoader.instantiateCharacter(packId, this.mesh, {
+      groundOffsetY: -Player.TOTAL_HEIGHT * 0.5,
+      facingOffsetYaw: Math.PI,
+      shadowGenerator: this.shadowGenerator,
+      manifestUrl,
+    });
+
+    if (!visual) {
+      return false;
+    }
+
+    if (this.disposed) {
+      visual.dispose();
+      return false;
+    }
+
+    this.characterVisual?.dispose();
+    this.characterVisual = visual;
+    this.animator.setClips(visual.clips);
+
+    // Hide fallback primitive capsule geometry while keeping the ECS root enabled.
+    this.mesh.isVisible = false;
+    this.visorMesh.setEnabled(false);
+    visual.setVisible(!this._inVehicle);
+    return true;
+  }
+
   /**
    * Disables character collision and hides the mesh when entering a vehicle.
    */
@@ -236,6 +332,7 @@ export class Player {
     this._isSprinting = false;
     this.verticalVelocity = 0;
     this.jumpBufferTimer = 0;
+    this.animator.stopAll();
     this.collider.setEnabled(false);
     this.mesh.setEnabled(false);
   }
@@ -257,30 +354,79 @@ export class Player {
       this.facingYaw = normalizeAngle(facingYaw);
     }
 
-    this.body.setTranslation(position, true);
-    this.body.setNextKinematicTranslation(position);
+    const safePos = this.resolveNonOverlappingStaticPosition(position);
+
+    this.body.setTranslation(safePos, true);
+    this.body.setNextKinematicTranslation(safePos);
     this.collider.setEnabled(true);
     this.mesh.setEnabled(true);
 
     Quaternion.RotationAxisToRef(Vector3.Up(), this.facingYaw, this.facingQuat);
-    Transform.x[this.entityId] = position.x;
-    Transform.y[this.entityId] = position.y;
-    Transform.z[this.entityId] = position.z;
+    Transform.x[this.entityId] = safePos.x;
+    Transform.y[this.entityId] = safePos.y;
+    Transform.z[this.entityId] = safePos.z;
     Transform.qx[this.entityId] = this.facingQuat.x;
     Transform.qy[this.entityId] = this.facingQuat.y;
     Transform.qz[this.entityId] = this.facingQuat.z;
     Transform.qw[this.entityId] = this.facingQuat.w;
 
-    PreviousTransform.x[this.entityId] = position.x;
-    PreviousTransform.y[this.entityId] = position.y;
-    PreviousTransform.z[this.entityId] = position.z;
+    PreviousTransform.x[this.entityId] = safePos.x;
+    PreviousTransform.y[this.entityId] = safePos.y;
+    PreviousTransform.z[this.entityId] = safePos.z;
     PreviousTransform.qx[this.entityId] = this.facingQuat.x;
     PreviousTransform.qy[this.entityId] = this.facingQuat.y;
     PreviousTransform.qz[this.entityId] = this.facingQuat.z;
     PreviousTransform.qw[this.entityId] = this.facingQuat.w;
 
-    this.mesh.position.set(position.x, position.y, position.z);
+    this.mesh.position.set(safePos.x, safePos.y, safePos.z);
     this.mesh.rotationQuaternion?.copyFrom(this.facingQuat);
+  }
+
+  private resolveNonOverlappingStaticPosition(target: Vec3Like): Vec3Like {
+    const world = this.physics.world;
+    const identityRot = { x: 0, y: 0, z: 0, w: 1 };
+    if (
+      world.intersectionWithShape(
+        target,
+        identityRot,
+        this.probeCapsule,
+        undefined,
+        COLLISION_GROUPS.EXIT_DOOR_RAY,
+        this.collider,
+      ) === null
+    ) {
+      return target;
+    }
+
+    const dirs: ReadonlyArray<readonly [number, number]> = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+      [0.7071, 0.7071],
+      [-0.7071, 0.7071],
+      [0.7071, -0.7071],
+      [-0.7071, -0.7071],
+    ];
+    for (const dist of [0.35, 0.75, 1.25]) {
+      for (const [dx, dz] of dirs) {
+        const cand = { x: target.x + dx * dist, y: target.y, z: target.z + dz * dist };
+        if (
+          world.intersectionWithShape(
+            cand,
+            identityRot,
+            this.probeCapsule,
+            undefined,
+            COLLISION_GROUPS.EXIT_DOOR_RAY,
+            this.collider,
+          ) === null
+        ) {
+          return cand;
+        }
+      }
+    }
+
+    return { x: target.x, y: target.y + 1.8, z: target.z };
   }
 
   /**
@@ -426,24 +572,91 @@ export class Player {
     }
 
     const currentPos = this.body.translation();
+    let nextX = currentPos.x + computedMove.x;
+    let nextY = currentPos.y + computedMove.y;
+    let nextZ = currentPos.z + computedMove.z;
+
+    // Guard against tunneling through thin walls when large steps or chunk-boundary overlaps occur
+    const identityRot = { x: 0, y: 0, z: 0, w: 1 };
+    const horizStep = Math.hypot(computedMove.x, computedMove.z);
+    if (horizStep > 0.001) {
+      const staticHit = this.physics.world.intersectionWithShape(
+        { x: nextX, y: nextY, z: nextZ },
+        identityRot,
+        this.probeCapsule,
+        undefined,
+        COLLISION_GROUPS.EXIT_DOOR_RAY,
+        this.collider,
+      );
+      if (staticHit !== null && staticHit.parent()?.isFixed()) {
+        // Keep vertical settlement when safe, reject horizontal penetration into static wall/building
+        const horizRejectedClear =
+          this.physics.world.intersectionWithShape(
+            { x: currentPos.x, y: nextY, z: currentPos.z },
+            identityRot,
+            this.probeCapsule,
+            undefined,
+            COLLISION_GROUPS.EXIT_DOOR_RAY,
+            this.collider,
+          ) === null;
+        if (horizRejectedClear) {
+          nextX = currentPos.x;
+          nextZ = currentPos.z;
+        }
+      }
+    }
+
     this.body.setNextKinematicTranslation({
-      x: currentPos.x + computedMove.x,
-      y: currentPos.y + computedMove.y,
-      z: currentPos.z + computedMove.z,
+      x: nextX,
+      y: nextY,
+      z: nextZ,
     });
 
-    // Smoothly rotate capsule toward movement direction (or camera aim direction when aiming).
-    if (isMoving) {
-      const targetYaw = Math.atan2(-this.moveDir.x, -this.moveDir.z);
-      const yawDiff = normalizeAngle(targetYaw - this.facingYaw);
-      const turnAlpha = 1 - Math.exp(-this.turnSpeed * dt);
-      this.facingYaw = normalizeAngle(this.facingYaw + yawDiff * turnAlpha);
-    } else if (camera.isAiming) {
+    const prevFacingYaw = this.facingYaw;
+
+    // Smoothly rotate capsule toward camera aim direction when aiming (allowing strafe),
+    // otherwise toward horizontal movement direction.
+    if (camera.isAiming) {
       const targetYaw = Math.atan2(-this.camForward.x, -this.camForward.z);
       const yawDiff = normalizeAngle(targetYaw - this.facingYaw);
       const turnAlpha = 1 - Math.exp(-this.turnSpeed * dt);
       this.facingYaw = normalizeAngle(this.facingYaw + yawDiff * turnAlpha);
+    } else if (isMoving) {
+      const targetYaw = Math.atan2(-this.moveDir.x, -this.moveDir.z);
+      const yawDiff = normalizeAngle(targetYaw - this.facingYaw);
+      const turnAlpha = 1 - Math.exp(-this.turnSpeed * dt);
+      this.facingYaw = normalizeAngle(this.facingYaw + yawDiff * turnAlpha);
     }
+
+    // Drive visual locomotion animation strictly from resolved physics displacement & facing.
+    const safeDt = dt > 1e-5 ? dt : 1 / 60;
+    const vx = computedMove.x / safeDt;
+    const vz = computedMove.z / safeDt;
+    const horizSpeed = Math.hypot(vx, vz);
+
+    let localMoveX = 0;
+    let localMoveZ = 0;
+    if (horizSpeed > 0.05) {
+      const fx = -Math.sin(this.facingYaw);
+      const fz = -Math.cos(this.facingYaw);
+      const rx = Math.cos(this.facingYaw);
+      const rz = -Math.sin(this.facingYaw);
+      localMoveX = (vx * rx + vz * rz) / horizSpeed;
+      localMoveZ = (vx * fx + vz * fz) / horizSpeed;
+    }
+
+    const yawRateRadPerSec = normalizeAngle(this.facingYaw - prevFacingYaw) / safeDt;
+    this.animator.update(dt, {
+      horizontalSpeedMs: horizSpeed,
+      verticalVelocityMs: this.verticalVelocity,
+      isGrounded: this._isGrounded,
+      isSprinting: this._isSprinting,
+      isAiming: camera.isAiming,
+      localMoveX,
+      localMoveZ,
+      yawRateRadPerSec,
+      enabled: !this._inVehicle,
+    });
   }
 
   /**
@@ -487,6 +700,14 @@ export class Player {
     }
     this.disposed = true;
     this._inVehicle = false;
+
+    this.animator.dispose();
+    this.characterVisual?.dispose();
+    this.characterVisual = null;
+    if (this.ownedCharacterLoader) {
+      void this.ownedCharacterLoader.dispose();
+      this.ownedCharacterLoader = null;
+    }
 
     if (this.physics.isInitialized) {
       this.physics.world.removeCharacterController(this.controller);

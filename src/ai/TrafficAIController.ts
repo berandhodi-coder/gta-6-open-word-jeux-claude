@@ -6,6 +6,7 @@ import type { RoadGraph } from '../data/RoadGraph.ts';
 import type { PhysicsWorld } from '../core/PhysicsWorld.ts';
 import type { GameWorld } from '../core/ecs.ts';
 import type { AmbientVehicleHandle } from '../vehicles/Car.ts';
+import type { MixamoCharacterLoader } from '../animation/MixamoCharacterLoader.ts';
 import {
   TrafficAI,
   type AmbientVehicleCandidate,
@@ -37,6 +38,8 @@ export class TrafficAIController {
   };
 
   private readonly sampleGroundY?: (x: number, z: number) => number;
+  private readonly shadowGenerator: ShadowGenerator;
+  private readonly characterLoader?: MixamoCharacterLoader;
 
   private aiSystem: TrafficAI | null = null;
   private elapsedMs = 0;
@@ -46,15 +49,18 @@ export class TrafficAIController {
     physics: PhysicsWorld,
     ecsWorld: GameWorld,
     roadGraph: RoadGraph,
-    _shadowGenerator: ShadowGenerator,
+    shadowGenerator: ShadowGenerator,
     _game: Game,
     sampleGroundY?: (x: number, z: number) => number,
+    characterLoader?: MixamoCharacterLoader,
   ) {
     this.scene = scene;
     this.physics = physics;
     this.ecsWorld = ecsWorld;
     this.roadGraph = roadGraph;
+    this.shadowGenerator = shadowGenerator;
     this.sampleGroundY = sampleGroundY;
+    this.characterLoader = characterLoader;
   }
 
   public start(): void {
@@ -71,6 +77,8 @@ export class TrafficAIController {
       {
         ...this.config,
         sampleGroundY: this.sampleGroundY,
+        shadowGenerator: this.shadowGenerator,
+        characterLoader: this.characterLoader,
       },
     );
   }

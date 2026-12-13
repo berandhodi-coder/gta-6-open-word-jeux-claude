@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@babylonjs/core": "^9.38.1",
+    "@babylonjs/loaders": "^9.39.0",
     "@dimforge/rapier3d-compat": "^0.21.0",
     "bitecs": "^0.4.0"
   },

@@ -197,6 +197,25 @@ export class RoadGraph {
   }
 
   /**
+   * Registers an auxiliary chunk-owned node (such as a plaza perimeter gateway)
+   * so `removeChunkRoads` cleanly removes it and all incident edges on unload.
+   */
+  public addAuxiliaryNode(node: RoadNode): boolean {
+    if (this.nodes.has(node.id)) {
+      return false;
+    }
+    const chunkKey = `${node.chunkX},${node.chunkZ}`;
+    this.nodes.set(node.id, { ...node });
+    let nodeIds = this.chunkNodes.get(chunkKey);
+    if (!nodeIds) {
+      nodeIds = [];
+      this.chunkNodes.set(chunkKey, nodeIds);
+    }
+    nodeIds.push(node.id);
+    return true;
+  }
+
+  /**
    * Safely removes all nodes owned by an unloading chunk and every incident edge,
    * regardless of which chunk originally registered that edge.
    */

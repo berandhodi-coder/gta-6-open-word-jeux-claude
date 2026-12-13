@@ -249,3 +249,356 @@ export function getPlazaPerimeterBridgeTarget(
     length: Number(Math.hypot(best.x - refX, best.z - refZ).toFixed(2)),
   };
 }
+
+export interface FittedOsmBox {
+  x: number;
+  z: number;
+  width: number;
+  depth: number;
+}
+
+export interface PlazaGatewayBridgeInfo {
+  gateNodeId: string;
+  gateChunkX: number;
+  gateChunkZ: number;
+  gateX: number;
+  gateZ: number;
+  osmNode: OsmRoadNodeRecord;
+  length: number;
+}
+
+interface SegmentCorridor {
+  ax: number;
+  az: number;
+  bx: number;
+  bz: number;
+  width: number;
+}
+
+let cachedPlazaBridgeCorridors: SegmentCorridor[] | null = null;
+
+function getPlazaBridgeCorridors(): SegmentCorridor[] {
+  if (cachedPlazaBridgeCorridors) {
+    return cachedPlazaBridgeCorridors;
+  }
+  const targets: Array<[number, number]> = [
+    [0, -1],
+    [-1, 0],
+    [1, 0],
+    [-1, 1],
+    [1, 1],
+    [0, 2],
+  ];
+  const corridors: SegmentCorridor[] = [];
+  for (const [cx, cz] of targets) {
+    const info = getPlazaGatewayBridgeInfo(cx, cz);
+    if (info) {
+      corridors.push({
+        ax: info.gateX,
+        az: info.gateZ,
+        bx: info.osmNode.x,
+        bz: info.osmNode.z,
+        width: 12,
+      });
+    }
+  }
+  cachedPlazaBridgeCorridors = corridors;
+  return corridors;
+}
+
+/**
+ * Safe perimeter gateway mapping so Central Plaza traffic enters/exits Hassan
+ * OSM roads along obstacle-free perimeter gates rather than slicing through
+ * Central Plaza walls, ramps, or `rabat_moroccan_house`.
+ */
+export function getPlazaGatewayBridgeInfo(
+  chunkX: number,
+  chunkZ: number,
+): PlazaGatewayBridgeInfo | null {
+  const bridge = getPlazaPerimeterBridgeTarget(chunkX, chunkZ);
+  if (!bridge) {
+    return null;
+  }
+  let gateNodeId = bridge.plazaNodeId;
+  let gateChunkX = 0;
+  let gateChunkZ = bridge.plazaNodeId === 'node_0_1_center' ? 1 : 0;
+  let gateX = 0;
+  let gateZ = gateChunkZ === 1 ? 100 : 0;
+
+  if (chunkX === 0 && chunkZ === -1) {
+    gateNodeId = 'plaza_gate_N';
+    gateChunkX = 0;
+    gateChunkZ = 0;
+    gateX = 0;
+    gateZ = -46;
+  } else if (chunkX === -1 && chunkZ === 0) {
+    gateNodeId = 'plaza_gate_W';
+    gateChunkX = 0;
+    gateChunkZ = 0;
+    gateX = -46;
+    gateZ = 0;
+  } else if (chunkX === 1 && chunkZ === 0) {
+    gateNodeId = 'plaza_gate_E';
+    gateChunkX = 0;
+    gateChunkZ = 0;
+    gateX = 46;
+    gateZ = 0;
+  }
+
+  return {
+    gateNodeId,
+    gateChunkX,
+    gateChunkZ,
+    gateX,
+    gateZ,
+    osmNode: bridge.osmNode,
+    length: Number(Math.hypot(bridge.osmNode.x - gateX, bridge.osmNode.z - gateZ).toFixed(2)),
+  };
+}
+
+function segmentToBoxDistSq(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  minX: number,
+  maxX: number,
+  minZ: number,
+  maxZ: number,
+): number {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dz = bz - az;
+  const tests: ReadonlyArray<readonly [number, number]> = [
+    [-dx, ax - minX],
+    [dx, maxX - ax],
+    [-dz, az - minZ],
+    [dz, maxZ - az],
+  ];
+  for (const [p, q] of tests) {
+    if (Math.abs(p) < 1e-9) {
+      if (q < 0) {
+        t0 = 2;
+        break;
+      }
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) {
+          t0 = 2;
+          break;
+        }
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) {
+          t0 = 2;
+          break;
+        }
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  if (t0 <= t1) {
+    return 0;
+  }
+
+  const ts = [0, 1];
+  if (Math.abs(dx) > 1e-9) {
+    const tx0 = (minX - ax) / dx;
+    const tx1 = (maxX - ax) / dx;
+    if (tx0 > 0 && tx0 < 1) ts.push(tx0);
+    if (tx1 > 0 && tx1 < 1) ts.push(tx1);
+  }
+  if (Math.abs(dz) > 1e-9) {
+    const tz0 = (minZ - az) / dz;
+    const tz1 = (maxZ - az) / dz;
+    if (tz0 > 0 && tz0 < 1) ts.push(tz0);
+    if (tz1 > 0 && tz1 < 1) ts.push(tz1);
+  }
+
+  let best = Number.POSITIVE_INFINITY;
+  for (const t of ts) {
+    const px = ax + dx * t;
+    const pz = az + dz * t;
+    const cx = Math.max(minX, Math.min(maxX, px));
+    const cz = Math.max(minZ, Math.min(maxZ, pz));
+    const d2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+    if (d2 < best) best = d2;
+  }
+
+  const corners: ReadonlyArray<readonly [number, number]> = [
+    [minX, minZ],
+    [maxX, minZ],
+    [minX, maxZ],
+    [maxX, maxZ],
+  ];
+  for (const [cx, cz] of corners) {
+    const d2 = pointToSegmentDistSq(cx, cz, ax, az, bx, bz);
+    if (d2 < best) best = d2;
+  }
+
+  return best;
+}
+
+function clipParametricSlab(
+  lo: number,
+  hi: number,
+  p0: number,
+  p1: number,
+): readonly [number, number] | null {
+  const dp = p1 - p0;
+  if (Math.abs(dp) < 1e-9) {
+    return p0 >= lo && p0 <= hi ? [0, 1] : null;
+  }
+  let a = (lo - p0) / dp;
+  let b = (hi - p0) / dp;
+  if (a > b) {
+    const tmp = a;
+    a = b;
+    b = tmp;
+  }
+  const s0 = Math.max(0, a);
+  const s1 = Math.min(1, b);
+  return s0 <= s1 ? [s0, s1] : null;
+}
+
+/**
+ * Fits an OSM building or landmark AABB cleanly outside nearby OSM streets
+ * (plus sidewalk/vehicle clearance `roadMargin`) and Central Plaza bridge
+ * corridors, trimming oversized AABBs so roads and sidewalks stay unobstructed
+ * and visual meshes match physics colliders 1:1.
+ */
+export function fitOsmBoxClearOfRoads(
+  chunkX: number,
+  chunkZ: number,
+  worldX: number,
+  worldZ: number,
+  width: number,
+  depth: number,
+  roadMargin = 1.5,
+  minDim = 4.0,
+  includePlazaBridges = true,
+): FittedOsmBox | null {
+  if (isWaterAt(worldX, worldZ)) {
+    return null;
+  }
+
+  let minX = worldX - width * 0.5;
+  let maxX = worldX + width * 0.5;
+  let minZ = worldZ - depth * 0.5;
+  let maxZ = worldZ + depth * 0.5;
+
+  const corridors: SegmentCorridor[] = [];
+  const seenEdgeIds = new Set<string>();
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dz = -2; dz <= 2; dz++) {
+      for (const edge of getOsmIncidentEdgesForChunk(chunkX + dx, chunkZ + dz)) {
+        if (seenEdgeIds.has(edge.id)) continue;
+        seenEdgeIds.add(edge.id);
+        const from = nodesById.get(edge.fromId);
+        const to = nodesById.get(edge.toId);
+        if (!from || !to) continue;
+        corridors.push({
+          ax: from.x,
+          az: from.z,
+          bx: to.x,
+          bz: to.z,
+          width: edge.width ?? 8,
+        });
+      }
+    }
+  }
+
+  if (includePlazaBridges && Math.abs(chunkX) <= 2 && chunkZ >= -2 && chunkZ <= 3) {
+    corridors.push(...getPlazaBridgeCorridors());
+  }
+
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    for (const seg of corridors) {
+      const clear = seg.width * 0.5 + roadMargin;
+      if (
+        segmentToBoxDistSq(seg.ax, seg.az, seg.bx, seg.bz, minX, maxX, minZ, maxZ) >=
+        clear * clear - 1e-4
+      ) {
+        continue;
+      }
+
+      const dx = seg.bx - seg.ax;
+      const dz = seg.bz - seg.az;
+      const candidates: Array<readonly [number, number, number, number]> = [];
+
+      const zSlab = clipParametricSlab(minZ - clear, maxZ + clear, seg.az, seg.bz);
+      if (zSlab) {
+        const xA = seg.ax + dx * zSlab[0];
+        const xB = seg.ax + dx * zSlab[1];
+        candidates.push([minX, Math.min(maxX, Math.min(xA, xB) - clear), minZ, maxZ]);
+        candidates.push([Math.max(minX, Math.max(xA, xB) + clear), maxX, minZ, maxZ]);
+      }
+
+      const xSlab = clipParametricSlab(minX - clear, maxX + clear, seg.ax, seg.bx);
+      if (xSlab) {
+        const zA = seg.az + dz * xSlab[0];
+        const zB = seg.az + dz * xSlab[1];
+        candidates.push([minX, maxX, minZ, Math.min(maxZ, Math.min(zA, zB) - clear)]);
+        candidates.push([minX, maxX, Math.max(minZ, Math.max(zA, zB) + clear), maxZ]);
+      }
+
+      let bestArea = -1;
+      let bestBox: readonly [number, number, number, number] | null = null;
+      for (const cand of candidates) {
+        const bw = cand[1] - cand[0];
+        const bd = cand[3] - cand[2];
+        if (bw < minDim || bd < minDim) continue;
+        if (
+          segmentToBoxDistSq(seg.ax, seg.az, seg.bx, seg.bz, cand[0], cand[1], cand[2], cand[3]) <
+          clear * clear - 1e-3
+        ) {
+          continue;
+        }
+        const area = bw * bd;
+        if (area > bestArea) {
+          bestArea = area;
+          bestBox = cand;
+        }
+      }
+
+      if (!bestBox) {
+        return null;
+      }
+      minX = bestBox[0];
+      maxX = bestBox[1];
+      minZ = bestBox[2];
+      maxZ = bestBox[3];
+      changed = true;
+    }
+    if (!changed) break;
+  }
+
+  const fittedW = maxX - minX;
+  const fittedD = maxZ - minZ;
+  if (fittedW < minDim || fittedD < minDim) {
+    return null;
+  }
+
+  const fittedX = (minX + maxX) * 0.5;
+  const fittedZ = (minZ + maxZ) * 0.5;
+  if (
+    isWaterAt(fittedX, fittedZ) ||
+    isWaterAt(minX, minZ) ||
+    isWaterAt(maxX, minZ) ||
+    isWaterAt(minX, maxZ) ||
+    isWaterAt(maxX, maxZ)
+  ) {
+    return null;
+  }
+
+  return {
+    x: Number(fittedX.toFixed(2)),
+    z: Number(fittedZ.toFixed(2)),
+    width: Number(fittedW.toFixed(2)),
+    depth: Number(fittedD.toFixed(2)),
+  };
+}
+

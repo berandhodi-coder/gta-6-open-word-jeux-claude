@@ -1,26 +1,32 @@
 import {
+  AbstractMesh,
+  AssetContainer,
   Color3,
+  LoadAssetContainerAsync,
   Mesh,
   MeshBuilder,
   Quaternion,
   Scene,
   ShadowGenerator,
   StandardMaterial,
+  TransformNode,
   Vector3,
   VertexData,
 } from '@babylonjs/core';
+import '@babylonjs/loaders/glTF/index.js';
 import type RAPIER from '@dimforge/rapier3d-compat';
 import type { RoadEdge, RoadGraph } from '../data/RoadGraph.ts';
 import type { OsmBuildingRecord, OsmRoadEdgeRecord } from '../data/osm/rabatOsmData.ts';
 import type { PhysicsWorld } from '../core/PhysicsWorld.ts';
 import {
+  fitOsmBoxClearOfRoads,
   getOsmBuildingsForChunk,
   getOsmIncidentEdgesForChunk,
   getOsmLandmarksForChunk,
   getOsmNodeById,
   getOsmNodesForChunk,
   getOsmOwnedEdgesForChunk,
-  getPlazaPerimeterBridgeTarget,
+  getPlazaGatewayBridgeInfo,
   isBoxClearOfOsmRoadsAndWater,
 } from './rabatOsmIndex.ts';
 import { getRabatZoneForChunk } from './rabatGeo.ts';
@@ -105,12 +111,35 @@ export const DEFAULT_OSM_DEM_TEST_BOUNDS: ChunkBounds = {
   maxChunkZ: 11,
 };
 
+export interface ChunkManagerOptions {
+  /** Override URL for the Rabat test building GLB (useful in tests or custom builds). */
+  buildingModelUrl?: string;
+}
+
+export const DEFAULT_RABAT_TEST_HOUSE_URL = '/assets/buildings/rabat_moroccan_house.glb';
+
+/**
+ * Safe placement for the single Blender-authored Moroccan house test building inside
+ * Central Plaza chunk (0, 0), on the NW plaza deck quadrant clear of roads, sidewalks,
+ * spawn, mission objectives, and existing obstacles.
+ * Inspected main structure bounds: 8.0m (X) x 5.86m (Y parapet, 6.51m roof turret) x 6.0m (Z),
+ * with front entrance facade facing +Z toward the central X-road and player spawn.
+ */
+export const RABAT_TEST_HOUSE_PLACEMENT = {
+  chunkX: 0,
+  chunkZ: 0,
+  position: { x: -20, y: 0.1, z: -15 },
+  colliderHalfExtents: { x: 4.05, y: 2.93, z: 3.15 },
+} as const;
+
 interface LoadedChunk {
   coord: ChunkCoord;
   meshes: Mesh[];
   materials: StandardMaterial[];
   bodies: RAPIER.RigidBody[];
   demHeights: Float32Array | null;
+  extraDisposables: Array<() => void>;
+  disposed?: boolean;
 }
 
 const PLAZA_PERIMETER_NEIGHBORS: ReadonlyArray<ChunkCoord> = [
@@ -158,16 +187,23 @@ export class ChunkManager {
   private lastDemFallbackReason: string | null = null;
   private lastOsmRoadFallbackReason: string | null = null;
 
+  private readonly buildingModelUrl: string;
+  private buildingContainer: AssetContainer | null = null;
+  private buildingContainerPromise: Promise<AssetContainer | null> | null = null;
+  private disposed = false;
+
   constructor(
     scene: Scene,
     physics: PhysicsWorld,
     shadowGenerator: ShadowGenerator,
     roadGraph: RoadGraph,
+    options: ChunkManagerOptions = {},
   ) {
     this.scene = scene;
     this.physics = physics;
     this.shadowGenerator = shadowGenerator;
     this.roadGraph = roadGraph;
+    this.buildingModelUrl = options.buildingModelUrl ?? DEFAULT_RABAT_TEST_HOUSE_URL;
   }
 
   /**
@@ -282,22 +318,29 @@ export class ChunkManager {
   }
 
   private processQueues(): void {
-    if (this.unloadingQueue.length > 0) {
+    let unloaded = 0;
+    while (this.unloadingQueue.length > 0 && unloaded < 3) {
       const coord = this.unloadingQueue.shift()!;
       const key = `${coord.x},${coord.z}`;
       const chunk = this.loadedChunks.get(key);
       if (chunk) {
         this.unloadChunk(key, chunk);
       }
+      unloaded++;
+    }
+
+    if (this.unloadingQueue.length > 0) {
       return;
     }
 
-    if (this.loadingQueue.length > 0) {
+    let loaded = 0;
+    while (this.loadingQueue.length > 0 && loaded < 3 && this.loadedChunks.size < 9) {
       const coord = this.loadingQueue.shift()!;
       const key = `${coord.x},${coord.z}`;
       this.queuedKeys.delete(key);
       if (!this.loadedChunks.has(key)) {
         this.loadChunk(coord.x, coord.z);
+        loaded++;
       }
     }
   }
@@ -1013,6 +1056,14 @@ export class ChunkManager {
     meshes: Mesh[],
     bodies: RAPIER.RigidBody[],
   ): void {
+    const fitted =
+      fitOsmBoxClearOfRoads(lm.chunkX, lm.chunkZ, lm.x, lm.z, lm.width, lm.depth, 0.8, 8.0, false) ??
+      lm;
+    const lmX = fitted.x;
+    const lmZ = fitted.z;
+    const lmWidth = fitted.width;
+    const lmDepth = fitted.depth;
+
     let baseMat: StandardMaterial = sandstoneMat;
     if (lm.kind === 'mausoleum' || lm.kind === 'mosque-soukaina') {
       baseMat = marbleMat;
@@ -1024,10 +1075,10 @@ export class ChunkManager {
 
     const baseMesh = MeshBuilder.CreateBox(
       `osmLandmark_${lm.osmWayId}`,
-      { width: lm.width, height: lm.height, depth: lm.depth },
+      { width: lmWidth, height: lm.height, depth: lmDepth },
       this.scene,
     );
-    baseMesh.position.set(lm.x, lm.height * 0.5, lm.z);
+    baseMesh.position.set(lmX, lm.height * 0.5, lmZ);
     baseMesh.receiveShadows = true;
     baseMesh.material = baseMat;
     this.shadowGenerator.addShadowCaster(baseMesh);
@@ -1035,8 +1086,8 @@ export class ChunkManager {
 
     bodies.push(
       this.physics.createStaticBox(
-        { x: lm.width * 0.5, y: lm.height * 0.5, z: lm.depth * 0.5 },
-        { x: lm.x, y: lm.height * 0.5, z: lm.z },
+        { x: lmWidth * 0.5, y: lm.height * 0.5, z: lmDepth * 0.5 },
+        { x: lmX, y: lm.height * 0.5, z: lmZ },
         { friction: 0.8, restitution: 0.05 },
       ),
     );
@@ -1044,10 +1095,10 @@ export class ChunkManager {
     if (lm.kind === 'hassan-tower') {
       const lantern = MeshBuilder.CreateBox(
         `osmLandmarkLantern_${lm.osmWayId}`,
-        { width: lm.width * 0.55, height: 7.5, depth: lm.depth * 0.55 },
+        { width: lmWidth * 0.55, height: 7.5, depth: lmDepth * 0.55 },
         this.scene,
       );
-      lantern.position.set(lm.x, lm.height + 3.75, lm.z);
+      lantern.position.set(lmX, lm.height + 3.75, lmZ);
       lantern.material = sandstoneMat;
       this.shadowGenerator.addShadowCaster(lantern);
       meshes.push(lantern);
@@ -1056,37 +1107,48 @@ export class ChunkManager {
         `osmLandmarkCap_${lm.osmWayId}`,
         {
           diameterTop: 0,
-          diameterBottom: Math.min(lm.width, lm.depth) * 0.9,
+          diameterBottom: Math.min(lmWidth, lmDepth) * 0.9,
           height: 6.5,
           tessellation: 4,
         },
         this.scene,
       );
-      cap.position.set(lm.x, lm.height + 3.25, lm.z);
+      cap.position.set(lmX, lm.height + 3.25, lmZ);
       cap.rotation.y = Math.PI * 0.25;
       cap.material = roofMat;
       this.shadowGenerator.addShadowCaster(cap);
       meshes.push(cap);
     } else if (lm.kind === 'bab-rouah') {
       // Monumental Almohad gate: flanking bastions and upper parapet
-      const bastionW = Math.max(3.5, lm.width * 0.28);
+      const bastionW = Math.max(3.5, lmWidth * 0.28);
+      const bastionH = lm.height + 3.0;
+      const bastionD = lmDepth;
       for (const side of [-1, 1]) {
+        const bastionX = lmX + side * (lmWidth * 0.5 - bastionW * 0.5);
         const bastion = MeshBuilder.CreateBox(
           `osmLandmarkBastion_${lm.osmWayId}_${side}`,
-          { width: bastionW, height: lm.height + 3.0, depth: lm.depth * 1.08 },
+          { width: bastionW, height: bastionH, depth: bastionD },
           this.scene,
         );
-        bastion.position.set(lm.x + side * (lm.width * 0.5 - bastionW * 0.5), (lm.height + 3.0) * 0.5, lm.z);
+        bastion.position.set(bastionX, bastionH * 0.5, lmZ);
         bastion.material = sandstoneMat;
         this.shadowGenerator.addShadowCaster(bastion);
         meshes.push(bastion);
+
+        bodies.push(
+          this.physics.createStaticBox(
+            { x: bastionW * 0.5, y: bastionH * 0.5, z: bastionD * 0.5 },
+            { x: bastionX, y: bastionH * 0.5, z: lmZ },
+            { friction: 0.8, restitution: 0.05 },
+          ),
+        );
       }
       const parapet = MeshBuilder.CreateBox(
         `osmLandmarkParapet_${lm.osmWayId}`,
-        { width: lm.width * 0.7, height: 1.8, depth: lm.depth * 0.9 },
+        { width: lmWidth * 0.7, height: 1.8, depth: lmDepth * 0.9 },
         this.scene,
       );
-      parapet.position.set(lm.x, lm.height + 0.9, lm.z);
+      parapet.position.set(lmX, lm.height + 0.9, lmZ);
       parapet.material = sandstoneMat;
       this.shadowGenerator.addShadowCaster(parapet);
       meshes.push(parapet);
@@ -1094,36 +1156,48 @@ export class ChunkManager {
       // Modern high-speed rail terminal: expansive canopy roof and glass facade
       const canopy = MeshBuilder.CreateBox(
         `osmLandmarkCanopy_${lm.osmWayId}`,
-        { width: lm.width * 1.08, height: 1.6, depth: lm.depth * 1.08 },
+        { width: lmWidth * 1.04, height: 1.6, depth: lmDepth * 1.02 },
         this.scene,
       );
-      canopy.position.set(lm.x, lm.height + 0.8, lm.z);
+      canopy.position.set(lmX, lm.height + 0.8, lmZ);
       canopy.material = stationMat;
       this.shadowGenerator.addShadowCaster(canopy);
       meshes.push(canopy);
 
+      const glassW = lmWidth * 0.85;
+      const glassH = lm.height * 0.65;
+      const glassD = 0.6;
+      const glassZ = lmZ + lmDepth * 0.5 + 0.2;
       const glassFacade = MeshBuilder.CreateBox(
         `osmLandmarkGlass_${lm.osmWayId}`,
-        { width: lm.width * 0.85, height: lm.height * 0.65, depth: 1.2 },
+        { width: glassW, height: glassH, depth: glassD },
         this.scene,
       );
-      glassFacade.position.set(lm.x, lm.height * 0.45, lm.z + lm.depth * 0.5 + 0.5);
+      glassFacade.position.set(lmX, lm.height * 0.45, glassZ);
       glassFacade.material = glassMat;
       this.shadowGenerator.addShadowCaster(glassFacade);
       meshes.push(glassFacade);
+
+      bodies.push(
+        this.physics.createStaticBox(
+          { x: glassW * 0.5, y: glassH * 0.5, z: glassD * 0.5 },
+          { x: lmX, y: lm.height * 0.45, z: glassZ },
+          { friction: 0.8, restitution: 0.05 },
+        ),
+      );
     } else if (lm.kind === 'mosque-soukaina') {
       // Grand Hay Riad Mosque: green roof cap on prayer hall plus square minaret tower
       const roof = MeshBuilder.CreateCylinder(
         `osmLandmarkRoof_${lm.osmWayId}`,
         {
           diameterTop: 0,
-          diameterBottom: Math.min(lm.width, lm.depth) * 0.7,
+          diameterBottom: Math.min(lmWidth, lmDepth) * 0.7,
           height: 6.0,
           tessellation: 4,
         },
         this.scene,
       );
-      roof.position.set(lm.x, lm.height + 3.0, lm.z);
+      roof.position.set(lmX, lm.height + 3.0, lmZ);
       roof.rotation.y = Math.PI * 0.25;
       roof.material = roofMat;
       this.shadowGenerator.addShadowCaster(roof);
@@ -1131,8 +1205,8 @@ export class ChunkManager {
 
       const minaretW = 5.2;
       const minaretH = 32.0;
-      const minaretX = lm.x + lm.width * 0.4;
-      const minaretZ = lm.z + lm.depth * 0.4;
+      const minaretX = lmX + lmWidth * 0.4;
+      const minaretZ = lmZ + lmDepth * 0.4;
       const minaret = MeshBuilder.CreateBox(
         `osmLandmarkMinaret_${lm.osmWayId}`,
         { width: minaretW, height: minaretH, depth: minaretW },
@@ -1163,15 +1237,15 @@ export class ChunkManager {
       meshes.push(minaretCap);
     } else if (lm.kind === 'commercial-hq') {
       // Modern corporate tower setback
-      const setbackW = lm.width * 0.65;
-      const setbackD = lm.depth * 0.65;
+      const setbackW = lmWidth * 0.65;
+      const setbackD = lmDepth * 0.65;
       const setbackH = 12.0;
       const setback = MeshBuilder.CreateBox(
         `osmLandmarkTower_${lm.osmWayId}`,
         { width: setbackW, height: setbackH, depth: setbackD },
         this.scene,
       );
-      setback.position.set(lm.x, lm.height + setbackH * 0.5, lm.z);
+      setback.position.set(lmX, lm.height + setbackH * 0.5, lmZ);
       setback.material = glassMat;
       this.shadowGenerator.addShadowCaster(setback);
       meshes.push(setback);
@@ -1179,21 +1253,74 @@ export class ChunkManager {
       bodies.push(
         this.physics.createStaticBox(
           { x: setbackW * 0.5, y: setbackH * 0.5, z: setbackD * 0.5 },
-          { x: lm.x, y: lm.height + setbackH * 0.5, z: lm.z },
+          { x: lmX, y: lm.height + setbackH * 0.5, z: lmZ },
           { friction: 0.8, restitution: 0.05 },
         ),
       );
     }
   }
 
+  private ensurePlazaPerimeterRing(): void {
+    const plazaNodes: Array<{ id: string; x: number; z: number; chunkX: number; chunkZ: number }> = [
+      { id: 'plaza_gate_W', x: -46, z: 0, chunkX: 0, chunkZ: 0 },
+      { id: 'plaza_gate_NW', x: -46, z: -46, chunkX: 0, chunkZ: 0 },
+      { id: 'plaza_gate_N', x: 0, z: -46, chunkX: 0, chunkZ: 0 },
+      { id: 'plaza_gate_NE', x: 46, z: -46, chunkX: 0, chunkZ: 0 },
+      { id: 'plaza_gate_E', x: 46, z: 0, chunkX: 0, chunkZ: 0 },
+      { id: 'plaza_gate_SW', x: -46, z: 100, chunkX: 0, chunkZ: 1 },
+      { id: 'plaza_gate_SE', x: 46, z: 100, chunkX: 0, chunkZ: 1 },
+    ];
+    for (const n of plazaNodes) {
+      if (this.loadedChunks.has(`${n.chunkX},${n.chunkZ}`) || this.roadGraph.getNode(`node_${n.chunkX}_${n.chunkZ}_center`)) {
+        this.roadGraph.addAuxiliaryNode({
+          id: n.id,
+          x: n.x,
+          z: n.z,
+          chunkX: n.chunkX,
+          chunkZ: n.chunkZ,
+          provenance: 'procedural',
+        });
+      }
+    }
+
+    const ringLinks: Array<[string, string, number, number]> = [
+      ['plaza_gate_W', 'plaza_gate_NW', 0, 0],
+      ['plaza_gate_NW', 'plaza_gate_N', 0, 0],
+      ['plaza_gate_N', 'plaza_gate_NE', 0, 0],
+      ['plaza_gate_NE', 'plaza_gate_E', 0, 0],
+      ['plaza_gate_W', 'plaza_gate_SW', 0, 1],
+      ['plaza_gate_SW', 'node_0_1_center', 0, 1],
+      ['node_0_1_center', 'plaza_gate_SE', 0, 1],
+      ['plaza_gate_SE', 'plaza_gate_E', 0, 1],
+    ];
+    for (const [aId, bId, cx, cz] of ringLinks) {
+      const a = this.roadGraph.getNode(aId);
+      const b = this.roadGraph.getNode(bId);
+      if (!a || !b) continue;
+      this.roadGraph.addEdgeIfConnected(cx, cz, {
+        id: [aId, bId].sort().join('_'),
+        fromId: aId,
+        toId: bId,
+        length: Number(Math.hypot(b.x - a.x, b.z - a.z).toFixed(2)),
+        speedLimit: 13.9,
+        width: 12,
+        roadClass: 'secondary',
+        oneway: false,
+        name: 'Central Plaza Perimeter',
+        provenance: 'procedural',
+      });
+    }
+  }
+
   private connectPlazaBridgeEdge(targetChunkX: number, targetChunkZ: number): void {
-    const bridge = getPlazaPerimeterBridgeTarget(targetChunkX, targetChunkZ);
+    const bridge = getPlazaGatewayBridgeInfo(targetChunkX, targetChunkZ);
     if (!bridge) {
       return;
     }
+    this.ensurePlazaPerimeterRing();
     const edge: RoadEdge = {
-      id: [bridge.plazaNodeId, bridge.osmNode.id].sort().join('_'),
-      fromId: bridge.plazaNodeId,
+      id: [bridge.gateNodeId, bridge.osmNode.id].sort().join('_'),
+      fromId: bridge.gateNodeId,
       toId: bridge.osmNode.id,
       length: bridge.length,
       speedLimit: 13.9,
@@ -1626,6 +1753,7 @@ export class ChunkManager {
         materials,
         bodies,
         demHeights,
+        extraDisposables: [],
       });
       return;
     }
@@ -1764,26 +1892,40 @@ export class ChunkManager {
         }
       }
 
-      // Verified OSM Hassan building footprints (skipping any oversized AABB that intrudes into Central Plaza or water)
+      // Verified OSM Hassan building footprints fitted clear of OSM streets, plaza bridges, and water
       const osmBuildings = getOsmBuildingsForChunk(chunkX, chunkZ);
       for (let i = 0; i < osmBuildings.length; i++) {
         const b = osmBuildings[i];
-        const halfW = b.width * 0.5;
-        const halfD = b.depth * 0.5;
+        const fitted = fitOsmBoxClearOfRoads(
+          chunkX,
+          chunkZ,
+          b.x,
+          b.z,
+          b.width,
+          b.depth,
+          1.5,
+          4.0,
+          true,
+        );
+        if (!fitted) {
+          continue;
+        }
+        const halfW = fitted.width * 0.5;
+        const halfD = fitted.depth * 0.5;
         const intrudesPlaza =
-          b.x + halfW > -50 &&
-          b.x - halfW < 50 &&
-          b.z + halfD > -50 &&
-          b.z - halfD < 150;
-        if (intrudesPlaza || isWaterAt(b.x, b.z)) {
+          fitted.x + halfW > -50 &&
+          fitted.x - halfW < 50 &&
+          fitted.z + halfD > -50 &&
+          fitted.z - halfD < 150;
+        if (intrudesPlaza) {
           continue;
         }
         const bMesh = MeshBuilder.CreateBox(
           `osmBuilding_${chunkX}_${chunkZ}_${i}`,
-          { width: b.width, height: b.height, depth: b.depth },
+          { width: fitted.width, height: b.height, depth: fitted.depth },
           this.scene,
         );
-        bMesh.position.set(b.x, b.height * 0.5, b.z);
+        bMesh.position.set(fitted.x, b.height * 0.5, fitted.z);
         bMesh.receiveShadows = true;
         bMesh.material = buildingMat;
         this.shadowGenerator.addShadowCaster(bMesh);
@@ -1791,8 +1933,8 @@ export class ChunkManager {
 
         bodies.push(
           this.physics.createStaticBox(
-            { x: b.width * 0.5, y: b.height * 0.5, z: b.depth * 0.5 },
-            { x: b.x, y: b.height * 0.5, z: b.z },
+            { x: fitted.width * 0.5, y: b.height * 0.5, z: fitted.depth * 0.5 },
+            { x: fitted.x, y: b.height * 0.5, z: fitted.z },
             { friction: 0.8, restitution: 0.05 },
           ),
         );
@@ -2006,16 +2148,146 @@ export class ChunkManager {
       meshes.push(foliage);
     }
 
-    this.loadedChunks.set(`${chunkX},${chunkZ}`, {
+    const loadedChunk: LoadedChunk = {
       coord: { x: chunkX, z: chunkZ },
       meshes,
       materials,
       bodies,
       demHeights,
+      extraDisposables: [],
+    };
+    this.loadedChunks.set(`${chunkX},${chunkZ}`, loadedChunk);
+
+    if (
+      chunkX === RABAT_TEST_HOUSE_PLACEMENT.chunkX &&
+      chunkZ === RABAT_TEST_HOUSE_PLACEMENT.chunkZ
+    ) {
+      this.attachRabatTestHouse(loadedChunk, bodies);
+    }
+  }
+
+  private getOrLoadBuildingContainer(): Promise<AssetContainer | null> {
+    if (this.disposed || !this.buildingModelUrl) {
+      return Promise.resolve(null);
+    }
+    if (this.buildingContainer) {
+      return Promise.resolve(this.buildingContainer);
+    }
+    if (typeof XMLHttpRequest !== 'function' && typeof window === 'undefined') {
+      return Promise.resolve(null);
+    }
+    if (!this.buildingContainerPromise) {
+      this.buildingContainerPromise = LoadAssetContainerAsync(
+        this.buildingModelUrl,
+        this.scene,
+        { pluginExtension: '.glb' },
+      )
+        .then((container) => {
+          if (this.disposed) {
+            container.dispose();
+            return null;
+          }
+          this.buildingContainer = container;
+          return container;
+        })
+        .catch((err) => {
+          if (!this.disposed) {
+            console.warn(
+              `[ChunkManager] Failed to load Rabat building GLB from ${this.buildingModelUrl}:`,
+              err,
+            );
+          }
+          this.buildingContainerPromise = null;
+          return null;
+        });
+    }
+    return this.buildingContainerPromise;
+  }
+
+  private attachRabatTestHouse(
+    chunk: LoadedChunk,
+    bodies: RAPIER.RigidBody[],
+  ): void {
+    const { position, colliderHalfExtents } = RABAT_TEST_HOUSE_PLACEMENT;
+
+    if (this.physics.isInitialized) {
+      bodies.push(
+        this.physics.createStaticBox(
+          {
+            x: colliderHalfExtents.x,
+            y: colliderHalfExtents.y,
+            z: colliderHalfExtents.z,
+          },
+          {
+            x: position.x,
+            y: position.y + colliderHalfExtents.y,
+            z: position.z,
+          },
+          { friction: 0.85, restitution: 0.05 },
+        ),
+      );
+    }
+
+    const key = `${chunk.coord.x},${chunk.coord.z}`;
+    void this.getOrLoadBuildingContainer().then((container) => {
+      if (
+        !container ||
+        this.disposed ||
+        chunk.disposed ||
+        this.loadedChunks.get(key) !== chunk
+      ) {
+        return;
+      }
+
+      const rootNode = new TransformNode('rabatTestHouseRoot_0_0', this.scene);
+      rootNode.position.set(position.x, position.y, position.z);
+
+      const entries = container.instantiateModelsToScene(
+        (name) => `rabatTestHouse_${name}`,
+        false,
+        { doNotInstantiate: true },
+      );
+
+      const addedMeshes: AbstractMesh[] = [];
+      for (const entryRoot of entries.rootNodes) {
+        entryRoot.parent = rootNode;
+        if (entryRoot instanceof AbstractMesh) {
+          addedMeshes.push(entryRoot);
+        }
+        for (const childMesh of entryRoot.getChildMeshes(false)) {
+          addedMeshes.push(childMesh);
+        }
+      }
+
+      for (const mesh of addedMeshes) {
+        if (mesh.name.includes('Display ground')) {
+          mesh.isVisible = false;
+          mesh.setEnabled(false);
+          continue;
+        }
+        mesh.receiveShadows = true;
+        this.shadowGenerator.addShadowCaster(mesh, true);
+      }
+
+      chunk.extraDisposables.push(() => {
+        for (const mesh of addedMeshes) {
+          this.shadowGenerator.removeShadowCaster(mesh);
+        }
+        entries.dispose();
+        if (!rootNode.isDisposed()) {
+          rootNode.dispose();
+        }
+      });
     });
   }
 
   private unloadChunk(key: string, chunk: LoadedChunk): void {
+    chunk.disposed = true;
+    for (const disposeExtra of chunk.extraDisposables) {
+      disposeExtra();
+    }
+    chunk.extraDisposables.length = 0;
+
     for (const mesh of chunk.meshes) {
       this.shadowGenerator.removeShadowCaster(mesh);
       if (!mesh.isDisposed()) {
@@ -2048,6 +2320,7 @@ export class ChunkManager {
    * Disposes all loaded chunks and clears references.
    */
   public dispose(): void {
+    this.disposed = true;
     this.loadingQueue.length = 0;
     this.unloadingQueue.length = 0;
     this.queuedKeys.clear();
@@ -2057,5 +2330,11 @@ export class ChunkManager {
       this.unloadChunk(key, chunk);
     }
     this.loadedChunks.clear();
+
+    if (this.buildingContainer) {
+      this.buildingContainer.dispose();
+      this.buildingContainer = null;
+    }
+    this.buildingContainerPromise = null;
   }
 }

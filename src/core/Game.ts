@@ -21,6 +21,7 @@ import { InputManager } from './InputManager.ts';
 import { PhysicsWorld } from './PhysicsWorld.ts';
 import { computeFrameTiming } from './frameTiming.ts';
 import { TrafficAIController } from '../ai/TrafficAIController.ts';
+import { MixamoCharacterLoader } from '../animation/MixamoCharacterLoader.ts';
 import { createMissionMarker } from '../missions/MissionMarker.ts';
 import { MissionManager } from '../missions/MissionManager.ts';
 
@@ -54,6 +55,7 @@ export class Game {
   private minimap: Minimap | null = null;
   private trafficAIController: TrafficAIController | null = null;
   private missionManager: MissionManager | null = null;
+  private characterLoader: MixamoCharacterLoader | null = null;
 
   private readonly cars: Car[] = [];
   private activeCar: Car | null = null;
@@ -170,6 +172,8 @@ export class Game {
       },
     );
 
+    this.characterLoader = new MixamoCharacterLoader(this.scene);
+
     this.trafficAIController = new TrafficAIController(
       this.scene,
       this.physics,
@@ -178,6 +182,7 @@ export class Game {
       this.basicScene.shadowGenerator,
       this,
       (x, z) => this.chunkManager?.sampleLoadedGroundY(x, z) ?? 0,
+      this.characterLoader,
     );
     this.trafficAIController.start();
 
@@ -186,7 +191,11 @@ export class Game {
       this.physics,
       this.ecsWorld,
       this.basicScene.shadowGenerator,
-      { startPosition: startPos },
+      {
+        startPosition: startPos,
+        characterLoader: this.characterLoader,
+        characterPackId: 'basic',
+      },
     );
     this.thirdPersonCamera.setExcludedCollider(this.player.collider);
 
@@ -320,6 +329,11 @@ export class Game {
 
     this.player?.dispose();
     this.player = null;
+
+    if (this.characterLoader) {
+      void this.characterLoader.dispose();
+      this.characterLoader = null;
+    }
 
     this.chunkManager?.dispose();
     this.chunkManager = null;

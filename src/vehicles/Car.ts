@@ -549,7 +549,9 @@ export class Car {
   }
 
   /**
-   * Computes a safe world-space exit point next to the driver door (or passenger/roof fallback).
+   * Computes a safe world-space exit point next to the driver door (or passenger/front/rear/roof fallback),
+   * sweeping and overlap-testing the full player capsule shape against static obstacles so exiting near
+   * walls, corners, or buildings never spawns the player inside solid geometry.
    */
   public getSafeExitPosition(): Vec3Like {
     const pos = this.chassisBody.translation();
@@ -557,7 +559,7 @@ export class Car {
     this.chassisQuat.set(rot.x, rot.y, rot.z, rot.w);
     this.chassisQuat.toRotationMatrix(this.rotMatrix);
 
-    // Local +X is the left (driver) door side when +Z is forward.
+    // Local +X is the left (driver) door side; local +Z is forward.
     Vector3.TransformNormalFromFloatsToRef(1, 0, 0, this.rotMatrix, this.leftVec);
     this.leftVec.y = 0;
     if (this.leftVec.lengthSquared() < 0.001) {
@@ -566,59 +568,124 @@ export class Car {
       this.leftVec.normalize();
     }
 
+    Vector3.TransformNormalFromFloatsToRef(0, 0, 1, this.rotMatrix, this.forwardVec);
+    this.forwardVec.y = 0;
+    if (this.forwardVec.lengthSquared() < 0.001) {
+      this.forwardVec.set(0, 0, 1);
+    } else {
+      this.forwardVec.normalize();
+    }
+
     const rapier = this.physics.rapier;
     const world = this.physics.world;
-    const rayOrigin = { x: pos.x, y: pos.y + 0.35, z: pos.z };
-    const doorOffset = 2.05;
+    const capsuleHalfHeight = 0.55;
+    const capsuleRadius = 0.35;
+    const exitCapsule = new rapier.Capsule(capsuleHalfHeight, capsuleRadius);
+    const identityRot = { x: 0, y: 0, z: 0, w: 1 };
 
-    // Try driver door (+leftVec)
-    const leftRay = new rapier.Ray(rayOrigin, {
-      x: this.leftVec.x,
-      y: 0,
-      z: this.leftVec.z,
-    });
-    const leftHit = world.castRay(
-      leftRay,
-      doorOffset + 0.4,
-      true,
-      undefined,
-      COLLISION_GROUPS.EXIT_DOOR_RAY,
-      this.chassisCollider,
-    );
-    if (leftHit === null) {
-      return {
-        x: pos.x + this.leftVec.x * doorOffset,
-        y: Math.max(pos.y + 0.65, 1.0),
-        z: pos.z + this.leftVec.z * doorOffset,
-      };
+    const candidates: Array<{ x: number; z: number; checkDoorSweep: boolean }> = [
+      // Primary driver & passenger doors
+      { x: pos.x + this.leftVec.x * 2.05, z: pos.z + this.leftVec.z * 2.05, checkDoorSweep: true },
+      { x: pos.x - this.leftVec.x * 2.05, z: pos.z - this.leftVec.z * 2.05, checkDoorSweep: true },
+      // Wider side clearance in case curb/prop hugs 2.05m
+      { x: pos.x + this.leftVec.x * 2.45, z: pos.z + this.leftVec.z * 2.45, checkDoorSweep: true },
+      { x: pos.x - this.leftVec.x * 2.45, z: pos.z - this.leftVec.z * 2.45, checkDoorSweep: true },
+      // Tighter side clearance when wall sits just outside 2.05m
+      { x: pos.x + this.leftVec.x * 1.72, z: pos.z + this.leftVec.z * 1.72, checkDoorSweep: true },
+      { x: pos.x - this.leftVec.x * 1.72, z: pos.z - this.leftVec.z * 1.72, checkDoorSweep: true },
+      // Rear and front exits if pinned on both flanks
+      { x: pos.x - this.forwardVec.x * 3.1, z: pos.z - this.forwardVec.z * 3.1, checkDoorSweep: true },
+      { x: pos.x + this.forwardVec.x * 3.1, z: pos.z + this.forwardVec.z * 3.1, checkDoorSweep: true },
+      // Diagonal corners
+      {
+        x: pos.x + this.leftVec.x * 1.85 - this.forwardVec.x * 2.1,
+        z: pos.z + this.leftVec.z * 1.85 - this.forwardVec.z * 2.1,
+        checkDoorSweep: true,
+      },
+      {
+        x: pos.x - this.leftVec.x * 1.85 - this.forwardVec.x * 2.1,
+        z: pos.z - this.leftVec.z * 1.85 - this.forwardVec.z * 2.1,
+        checkDoorSweep: true,
+      },
+    ];
+
+    const resolveGroundY = (wx: number, wz: number): number => {
+      const groundRay = new rapier.Ray(
+        { x: wx, y: pos.y + 1.8, z: wz },
+        { x: 0, y: -1, z: 0 },
+      );
+      const groundHit = world.castRay(
+        groundRay,
+        6.0,
+        true,
+        undefined,
+        COLLISION_GROUPS.EXIT_DOOR_RAY,
+        this.chassisCollider,
+      );
+      if (groundHit !== null) {
+        const hitY = pos.y + 1.8 - groundHit.timeOfImpact;
+        if (hitY <= pos.y + 0.6) {
+          return hitY;
+        }
+      }
+      return pos.y - 0.35;
+    };
+
+    for (const cand of candidates) {
+      const groundY = resolveGroundY(cand.x, cand.z);
+      const candY = Math.max(groundY + capsuleHalfHeight + capsuleRadius + 0.08, pos.y + 0.65, 1.0);
+
+      if (cand.checkDoorSweep) {
+        const sweepOrigin = { x: pos.x, y: candY, z: pos.z };
+        const sweepDir = { x: cand.x - pos.x, y: 0, z: cand.z - pos.z };
+        const sweepHit = world.castShape(
+          sweepOrigin,
+          identityRot,
+          sweepDir,
+          exitCapsule,
+          1.0,
+          1.0,
+          true,
+          undefined,
+          COLLISION_GROUPS.EXIT_DOOR_RAY,
+          this.chassisCollider,
+        );
+        if (sweepHit !== null) {
+          continue;
+        }
+      }
+
+      const overlap = world.intersectionWithShape(
+        { x: cand.x, y: candY, z: cand.z },
+        identityRot,
+        exitCapsule,
+        undefined,
+        COLLISION_GROUPS.EXIT_DOOR_RAY,
+        this.chassisCollider,
+      );
+      if (overlap === null) {
+        return { x: cand.x, y: candY, z: cand.z };
+      }
     }
 
-    // Try passenger door (-leftVec)
-    const rightRay = new rapier.Ray(rayOrigin, {
-      x: -this.leftVec.x,
-      y: 0,
-      z: -this.leftVec.z,
-    });
-    const rightHit = world.castRay(
-      rightRay,
-      doorOffset + 0.4,
-      true,
-      undefined,
-      COLLISION_GROUPS.EXIT_DOOR_RAY,
-      this.chassisCollider,
-    );
-    if (rightHit === null) {
-      return {
-        x: pos.x - this.leftVec.x * doorOffset,
-        y: Math.max(pos.y + 0.65, 1.0),
-        z: pos.z - this.leftVec.z * doorOffset,
-      };
+    // Elevated roof fallback if surrounded on all sides
+    for (const roofY of [pos.y + 2.25, pos.y + 2.85]) {
+      const overlap = world.intersectionWithShape(
+        { x: pos.x, y: roofY, z: pos.z },
+        identityRot,
+        exitCapsule,
+        undefined,
+        COLLISION_GROUPS.EXIT_DOOR_RAY,
+        this.chassisCollider,
+      );
+      if (overlap === null) {
+        return { x: pos.x, y: roofY, z: pos.z };
+      }
     }
 
-    // Fallback above car roof if pinned on both sides
     return {
       x: pos.x,
-      y: pos.y + 2.2,
+      y: pos.y + 2.4,
       z: pos.z,
     };
   }

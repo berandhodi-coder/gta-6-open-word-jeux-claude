@@ -1,11 +1,12 @@
 import {
-  Color3,
   Mesh,
   MeshBuilder,
   Quaternion,
   Scene,
+  ShadowGenerator,
   StandardMaterial,
   Vector3,
+  Color3,
 } from '@babylonjs/core';
 import type RAPIER from '@dimforge/rapier3d-compat';
 import { removeEntity, type EntityId } from 'bitecs';
@@ -21,13 +22,26 @@ import {
 } from '../core/ecs.ts';
 import type { AmbientVehicleHandle } from '../vehicles/Car.ts';
 import {
+  LocomotionAnimator,
+  type LocomotionState,
+} from '../animation/LocomotionAnimator.ts';
+import type { CharacterPackId } from '../animation/CharacterPackCatalog.ts';
+import type {
+  LoadedCharacterVisual,
+  MixamoCharacterLoader,
+} from '../animation/MixamoCharacterLoader.ts';
+import {
+  AI_VEHICLE_MIN_SPEED,
   PEDESTRIAN_HALF_HEIGHT,
   findReturnVehicleNav,
+  replanPedestrianNav,
+  replanVehicleNav,
   spawnPedestrianNavNear,
   spawnVehicleNavNear,
   stepPedestrianNav,
   stepVehicleNav,
   type NavVec3,
+  type PathClearPredicate,
   type PedestrianNavState,
   type VehicleNavState,
 } from './trafficNavigation.ts';
@@ -39,6 +53,10 @@ export interface TrafficAIConfig {
   maxSpeed: number;
   pedestrianDensity: number;
   sampleGroundY?: (x: number, z: number) => number;
+  characterLoader?: MixamoCharacterLoader;
+  pedestrianPackId?: CharacterPackId;
+  pedestrianManifestUrl?: string;
+  shadowGenerator?: ShadowGenerator;
 }
 
 export interface AmbientVehicleCandidate {
@@ -53,6 +71,9 @@ interface AIVehicleRuntime {
   mesh: Mesh;
   baseSpeed: number;
   nav: VehicleNavState;
+  lastPosX: number;
+  lastPosZ: number;
+  lastYaw: number;
 }
 
 interface PedestrianRuntime {
@@ -61,6 +82,11 @@ interface PedestrianRuntime {
   collider: RAPIER.Collider;
   mesh: Mesh;
   nav: PedestrianNavState;
+  animator: LocomotionAnimator;
+  visual: LoadedCharacterVisual | null;
+  lastPosX: number;
+  lastPosZ: number;
+  lastYaw: number;
 }
 
 const MIN_VEHICLE_SPAWN_DIST_SQ = 8 * 8;
@@ -70,7 +96,8 @@ const PLAYER_SLOWDOWN_RADIUS_SQ = 12 * 12;
 /**
  * Traffic AI: vehicles follow connected RoadGraph lanes between chunk intersections,
  * and pedestrians traverse connected sidewalk segments/crosswalks along those same edges.
- * All movement is kinematic (Rapier kinematic-position bodies) synced through bitECS.
+ * All movement is kinematic (Rapier kinematic-position bodies) synced through bitECS,
+ * guarded by real Rapier shape-casts against static buildings, walls, and live traffic hazards.
  */
 export class TrafficAI {
   private readonly scene: Scene;
@@ -85,6 +112,10 @@ export class TrafficAI {
 
   private readonly vehicleMaterial: StandardMaterial;
   private readonly pedestrianMaterial: StandardMaterial;
+
+  private vehicleSweepBox: RAPIER.Cuboid | null = null;
+  private pedestrianSweepCapsule: RAPIER.Capsule | null = null;
+  private readonly staticPathChecker: PathClearPredicate;
 
   private lastSpawnTimeMs = Number.NEGATIVE_INFINITY;
   private spawnCounter = 0;
@@ -112,6 +143,10 @@ export class TrafficAI {
       maxSpeed: config.maxSpeed ?? 12,
       pedestrianDensity: config.pedestrianDensity ?? 0.15,
       sampleGroundY: config.sampleGroundY,
+      characterLoader: config.characterLoader,
+      pedestrianPackId: config.pedestrianPackId ?? 'basic',
+      pedestrianManifestUrl: config.pedestrianManifestUrl,
+      shadowGenerator: config.shadowGenerator,
     };
 
     this.vehicleMaterial = new StandardMaterial('trafficAI_vehicleMat', this.scene);
@@ -120,6 +155,9 @@ export class TrafficAI {
 
     this.pedestrianMaterial = new StandardMaterial('trafficAI_pedestrianMat', this.scene);
     this.pedestrianMaterial.diffuseColor = new Color3(0.75, 0.72, 0.68);
+
+    this.staticPathChecker = (ax, az, bx, bz, actorKind) =>
+      this.isStaticCorridorClear(ax, az, bx, bz, actorKind);
   }
 
   public isDisposed(): boolean {
@@ -132,6 +170,237 @@ export class TrafficAI {
 
   public getPedestrianCount(): number {
     return this.pedestrians.size;
+  }
+
+  public getPedestrianAnimationState(entityId: EntityId): LocomotionState | null {
+    return this.pedestrians.get(entityId)?.animator.getState() ?? null;
+  }
+
+  public getPedestrianAnimator(entityId: EntityId): LocomotionAnimator | null {
+    return this.pedestrians.get(entityId)?.animator ?? null;
+  }
+
+  private getVehicleSweepShape(): RAPIER.Cuboid | null {
+    if (!this.physics.isInitialized) {
+      return null;
+    }
+    if (!this.vehicleSweepBox) {
+      this.vehicleSweepBox = new this.physics.rapier.Cuboid(0.85, 0.35, 1.95);
+    }
+    return this.vehicleSweepBox;
+  }
+
+  private getPedestrianSweepShape(): RAPIER.Capsule | null {
+    if (!this.physics.isInitialized) {
+      return null;
+    }
+    if (!this.pedestrianSweepCapsule) {
+      this.pedestrianSweepCapsule = new this.physics.rapier.Capsule(0.35, 0.26);
+    }
+    return this.pedestrianSweepCapsule;
+  }
+
+  private yawToQuatObj(yaw: number): { x: number; y: number; z: number; w: number } {
+    const half = yaw * 0.5;
+    return { x: 0, y: Math.sin(half), z: 0, w: Math.cos(half) };
+  }
+
+  private getClearanceCenterY(x: number, z: number): number {
+    const g = this.sampleGroundY ? this.sampleGroundY(x, z) : 0;
+    const baseY = Number.isFinite(g) ? g : 0;
+    // Bottom of sweep shape sits >= 0.55m above road/ground surface so flat road/terrain heightfields never false-trigger
+    return baseY + 0.90;
+  }
+
+  /**
+   * Checks via real Rapier shape-cast whether a road or sidewalk segment is free of
+   * static building, wall, landmark, and obstacle colliders.
+   */
+  public isStaticCorridorClear(
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number,
+    actorKind: 'vehicle' | 'pedestrian',
+  ): boolean {
+    if (!this.physics.isInitialized) {
+      return true;
+    }
+    const shape =
+      actorKind === 'vehicle'
+        ? this.getVehicleSweepShape()
+        : this.getPedestrianSweepShape();
+    if (!shape) {
+      return true;
+    }
+
+    const startY = this.getClearanceCenterY(ax, az);
+    const endY = this.getClearanceCenterY(bx, bz);
+    const dx = bx - ax;
+    const dz = bz - az;
+    const rot =
+      actorKind === 'vehicle'
+        ? this.yawToQuatObj(Math.atan2(dx, dz))
+        : { x: 0, y: 0, z: 0, w: 1 };
+
+    const groups =
+      actorKind === 'vehicle'
+        ? COLLISION_GROUPS.AI_VEHICLE_OBSTACLE_CAST
+        : COLLISION_GROUPS.PEDESTRIAN_OBSTACLE_CAST;
+    const world = this.physics.world;
+    const staticFilter = (col: RAPIER.Collider): boolean => {
+      const parent = col.parent();
+      if (!parent || !parent.isFixed()) return false;
+      const shape = col.shape;
+      if (shape && shape.type === this.physics.rapier.ShapeType.Cuboid) {
+        const he = (shape as RAPIER.Cuboid).halfExtents;
+        if (he.x > 30 || he.z > 30) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (dx * dx + dz * dz < 1e-4) {
+      return (
+        world.intersectionWithShape(
+          { x: ax, y: startY, z: az },
+          rot,
+          shape,
+          undefined,
+          groups,
+          undefined,
+          undefined,
+          staticFilter,
+        ) === null
+      );
+    }
+
+    const hit = world.castShape(
+      { x: ax, y: startY, z: az },
+      rot,
+      { x: dx, y: endY - startY, z: dz },
+      shape,
+      1.0,
+      1.0,
+      true,
+      undefined,
+      groups,
+      undefined,
+      undefined,
+      staticFilter,
+    );
+    return hit === null;
+  }
+
+  private castObstacleAhead(
+    ax: number,
+    az: number,
+    dirX: number,
+    dirZ: number,
+    distance: number,
+    yaw: number,
+    actorKind: 'vehicle' | 'pedestrian',
+    excludeBody: RAPIER.RigidBody,
+  ): { toi: number; isFixed: boolean } | null {
+    if (!this.physics.isInitialized || distance <= 1e-4) {
+      return null;
+    }
+    const shape =
+      actorKind === 'vehicle'
+        ? this.getVehicleSweepShape()
+        : this.getPedestrianSweepShape();
+    if (!shape) {
+      return null;
+    }
+
+    const startY = this.getClearanceCenterY(ax, az);
+    const endY = this.getClearanceCenterY(ax + dirX * distance, az + dirZ * distance);
+    const rot =
+      actorKind === 'vehicle'
+        ? this.yawToQuatObj(yaw)
+        : { x: 0, y: 0, z: 0, w: 1 };
+    const groups =
+      actorKind === 'vehicle'
+        ? COLLISION_GROUPS.AI_VEHICLE_OBSTACLE_CAST
+        : COLLISION_GROUPS.PEDESTRIAN_OBSTACLE_CAST;
+
+    const staticFilter = (col: RAPIER.Collider): boolean => {
+      if (col.parent() === excludeBody) return false;
+      const parent = col.parent();
+      if (!parent || !parent.isFixed()) return false;
+      const shape = col.shape;
+      if (shape && shape.type === this.physics.rapier.ShapeType.Cuboid) {
+        const he = (shape as RAPIER.Cuboid).halfExtents;
+        if (he.x > 30 || he.z > 30) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const hit = this.physics.world.castShape(
+      { x: ax, y: startY, z: az },
+      rot,
+      { x: dirX * distance, y: endY - startY, z: dirZ * distance },
+      shape,
+      1.0,
+      1.0,
+      true,
+      undefined,
+      groups,
+      undefined,
+      undefined,
+      staticFilter,
+    );
+    if (!hit) {
+      return null;
+    }
+    const parent = hit.collider.parent();
+    return {
+      toi: hit.time_of_impact,
+      isFixed: Boolean(parent?.isFixed()),
+    };
+  }
+
+  private isStaticPointBlocked(
+    x: number,
+    z: number,
+    yaw: number,
+    actorKind: 'vehicle' | 'pedestrian',
+    excludeBody?: RAPIER.RigidBody,
+  ): boolean {
+    if (!this.physics.isInitialized) {
+      return false;
+    }
+    const shape =
+      actorKind === 'vehicle'
+        ? this.getVehicleSweepShape()
+        : this.getPedestrianSweepShape();
+    if (!shape) {
+      return false;
+    }
+    const y = this.getClearanceCenterY(x, z);
+    const rot =
+      actorKind === 'vehicle'
+        ? this.yawToQuatObj(yaw)
+        : { x: 0, y: 0, z: 0, w: 1 };
+    const groups =
+      actorKind === 'vehicle'
+        ? COLLISION_GROUPS.AI_VEHICLE_OBSTACLE_CAST
+        : COLLISION_GROUPS.PEDESTRIAN_OBSTACLE_CAST;
+    return (
+      this.physics.world.intersectionWithShape(
+        { x, y, z },
+        rot,
+        shape,
+        undefined,
+        groups,
+        undefined,
+        excludeBody,
+        (col) => Boolean(col.parent()?.isFixed()),
+      ) !== null
+    );
   }
 
   /**
@@ -218,7 +487,16 @@ export class TrafficAI {
     if (this.disposed || !this.physics.isInitialized) {
       return false;
     }
-    return findReturnVehicleNav(this.roadGraph, position, yaw, 8) !== null;
+    return (
+      findReturnVehicleNav(
+        this.roadGraph,
+        position,
+        yaw,
+        8,
+        25,
+        this.staticPathChecker,
+      ) !== null
+    );
   }
 
   /**
@@ -246,6 +524,8 @@ export class TrafficAI {
       position,
       yaw,
       handle.baseSpeed,
+      25,
+      this.staticPathChecker,
     );
     if (!nav) {
       return false;
@@ -305,6 +585,9 @@ export class TrafficAI {
       mesh: handle.mesh,
       baseSpeed: handle.baseSpeed,
       nav,
+      lastPosX: nav.position.x,
+      lastPosZ: nav.position.z,
+      lastYaw: nav.yaw,
     });
     return true;
   }
@@ -368,9 +651,10 @@ export class TrafficAI {
   }
 
   private spawnVehicleNearPlayer(playerPosition: Vector3): void {
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       const probeAngle = Math.random() * Math.PI * 2;
-      const probeDist = 30 + Math.random() * 60;
+      const probeDist = attempt === 0 && this.vehicles.size === 0 ? 0 : 30 + Math.random() * 60;
+      const probeMaxDist = attempt === 0 && this.vehicles.size === 0 ? 150 : 80;
       this.scratchPos.set(
         playerPosition.x + Math.cos(probeAngle) * probeDist,
         0,
@@ -380,14 +664,20 @@ export class TrafficAI {
       const nav = spawnVehicleNavNear(
         this.roadGraph,
         { x: this.scratchPos.x, z: this.scratchPos.z },
-        80,
+        probeMaxDist,
         this.config.maxSpeed,
+        Math.random,
+        undefined,
       );
       if (!nav) {
         continue;
       }
 
       if (!this.isPositionClear(this.vehicles.values(), nav.position, MIN_VEHICLE_SPAWN_DIST_SQ)) {
+        continue;
+      }
+
+      if (this.isStaticPointBlocked(nav.position.x, nav.position.z, nav.yaw, 'vehicle')) {
         continue;
       }
 
@@ -415,15 +705,19 @@ export class TrafficAI {
         mesh,
         baseSpeed: nav.speed,
         nav,
+        lastPosX: nav.position.x,
+        lastPosZ: nav.position.z,
+        lastYaw: nav.yaw,
       });
       return;
     }
   }
 
   private spawnPedestrianNearPlayer(playerPosition: Vector3): void {
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       const probeAngle = Math.random() * Math.PI * 2;
-      const probeDist = 18 + Math.random() * 55;
+      const probeDist = attempt === 0 && this.pedestrians.size === 0 ? 0 : 18 + Math.random() * 55;
+      const probeMaxDist = attempt === 0 && this.pedestrians.size === 0 ? 120 : 80;
       this.scratchPos.set(
         playerPosition.x + Math.cos(probeAngle) * probeDist,
         0,
@@ -433,7 +727,9 @@ export class TrafficAI {
       const nav = spawnPedestrianNavNear(
         this.roadGraph,
         { x: this.scratchPos.x, z: this.scratchPos.z },
-        80,
+        probeMaxDist,
+        Math.random,
+        undefined,
       );
       if (!nav) {
         continue;
@@ -446,6 +742,10 @@ export class TrafficAI {
           MIN_PEDESTRIAN_SPAWN_DIST_SQ,
         )
       ) {
+        continue;
+      }
+
+      if (this.isStaticPointBlocked(nav.position.x, nav.position.z, nav.yaw, 'pedestrian')) {
         continue;
       }
 
@@ -465,16 +765,63 @@ export class TrafficAI {
       );
 
       const entityId = spawnKinematicEntity(this.ecsWorld, body, mesh);
+      const animator = new LocomotionAnimator({}, {
+        walkReferenceSpeedMs: 1.4,
+        runReferenceSpeedMs: 4.5,
+        idleSpeedThresholdMs: 0.2,
+      });
 
-      this.pedestrians.set(entityId, {
+      const runtime: PedestrianRuntime = {
         entityId,
         body,
         collider,
         mesh,
         nav,
-      });
+        animator,
+        visual: null,
+        lastPosX: nav.position.x,
+        lastPosZ: nav.position.z,
+        lastYaw: nav.yaw,
+      };
+      this.pedestrians.set(entityId, runtime);
+
+      if (this.config.characterLoader) {
+        void this.attachPedestrianVisual(runtime);
+      }
       return;
     }
+  }
+
+  private async attachPedestrianVisual(runtime: PedestrianRuntime): Promise<void> {
+    const loader = this.config.characterLoader;
+    if (!loader || this.disposed || !this.pedestrians.has(runtime.entityId)) {
+      return;
+    }
+
+    const visual = await loader.instantiateCharacter(
+      this.config.pedestrianPackId ?? 'basic',
+      runtime.mesh,
+      {
+        groundOffsetY: -PEDESTRIAN_HALF_HEIGHT,
+        modelScale: (PEDESTRIAN_HALF_HEIGHT * 2) / 1.809,
+        facingOffsetYaw: 0,
+        shadowGenerator: this.config.shadowGenerator,
+        manifestUrl: this.config.pedestrianManifestUrl,
+      },
+    );
+
+    if (!visual) {
+      return;
+    }
+
+    if (this.disposed || !this.pedestrians.has(runtime.entityId) || runtime.mesh.isDisposed()) {
+      visual.dispose();
+      return;
+    }
+
+    runtime.visual = visual;
+    runtime.animator.setClips(visual.clips);
+    runtime.mesh.isVisible = false;
   }
 
   private isPositionClear(
@@ -537,23 +884,181 @@ export class TrafficAI {
     return { body, collider };
   }
 
+  private computeLeadVehicleGapSpeed(state: AIVehicleRuntime, targetSpeed: number): number {
+    const fx = Math.sin(state.nav.yaw);
+    const fz = Math.cos(state.nav.yaw);
+    let capped = targetSpeed;
+
+    for (const other of this.vehicles.values()) {
+      if (other.entityId === state.entityId) continue;
+      const dx = other.nav.position.x - state.nav.position.x;
+      const dz = other.nav.position.z - state.nav.position.z;
+      const forwardDist = dx * fx + dz * fz;
+      if (forwardDist <= 0 || forwardDist > 12.0) {
+        continue;
+      }
+      const lateralDist = Math.abs(dx * -fz + dz * fx);
+      if (lateralDist > 2.0) {
+        continue;
+      }
+      // Match or yield when another AI vehicle occupies the lane ahead
+      if (forwardDist < 5.2) {
+        return 0;
+      }
+      if (forwardDist < 10.5) {
+        const factor = Math.max(0, (forwardDist - 5.2) / (10.5 - 5.2));
+        capped = Math.min(capped, Math.max(other.nav.speed * 0.9, state.baseSpeed * factor));
+      }
+    }
+
+    return capped;
+  }
+
   private updateVehicles(dt: number, playerPosition: Vector3): void {
     for (const state of [...this.vehicles.values()]) {
-      const dx = state.nav.position.x - playerPosition.x;
-      const dz = state.nav.position.z - playerPosition.z;
-      const distToPlayerSq = dx * dx + dz * dz;
+      const prevX = state.nav.position.x;
+      const prevZ = state.nav.position.z;
+      const prevYaw = state.nav.yaw;
 
+      let targetSpeed = Math.min(state.baseSpeed, this.config.maxSpeed);
+
+      const pdx = state.nav.position.x - playerPosition.x;
+      const pdz = state.nav.position.z - playerPosition.z;
+      const distToPlayerSq = pdx * pdx + pdz * pdz;
       if (distToPlayerSq < PLAYER_SLOWDOWN_RADIUS_SQ) {
-        state.nav.speed = Math.max(2, state.nav.speed * 0.97);
-      } else {
-        state.nav.speed = Math.min(state.baseSpeed, state.nav.speed + dt * 4);
+        targetSpeed = Math.min(targetSpeed, Math.max(2, state.nav.speed * 0.95));
       }
 
-      const status = stepVehicleNav(state.nav, dt, this.roadGraph);
+      // Check spacing to leading AI vehicles
+      targetSpeed = this.computeLeadVehicleGapSpeed(state, targetSpeed);
+
+      // Forward Rapier shape-cast against static buildings/walls, player, dynamic props, & player car
+      const fx = Math.sin(state.nav.yaw);
+      const fz = Math.cos(state.nav.yaw);
+      const lookAhead = Math.max(4.5, targetSpeed * dt + 3.2);
+      const obstacleHit = this.castObstacleAhead(
+        state.nav.position.x,
+        state.nav.position.z,
+        fx,
+        fz,
+        lookAhead,
+        state.nav.yaw,
+        'vehicle',
+        state.body,
+      );
+
+      let staticBlockedAhead = false;
+      if (obstacleHit !== null) {
+        const hitDist = obstacleHit.toi * lookAhead;
+        if (hitDist <= 2.4) {
+          targetSpeed = 0;
+          staticBlockedAhead = obstacleHit.isFixed;
+        } else {
+          const brakeScale = Math.max(0, (hitDist - 2.4) / Math.max(0.5, lookAhead - 2.4));
+          targetSpeed = Math.min(targetSpeed, state.baseSpeed * brakeScale);
+        }
+      }
+
+      if (targetSpeed <= 0.05) {
+        state.nav.speed = 0;
+        if (staticBlockedAhead) {
+          // Try replanning onto an unobstructed alternate connected road edge
+          const rerouted = replanVehicleNav(
+            state.nav,
+            this.roadGraph,
+            Math.random,
+            this.staticPathChecker,
+            this.config.maxSpeed,
+          );
+          if (!rerouted) {
+            // Confirm underlying edge hasn't unloaded; stay parked safely outside the building
+            const checkStatus = stepVehicleNav(
+              state.nav,
+              0,
+              this.roadGraph,
+              Math.random,
+              this.staticPathChecker,
+              this.config.maxSpeed,
+            );
+            if (checkStatus === 'invalid') {
+              this.disposeVehicle(state);
+              continue;
+            }
+          }
+        } else {
+          const checkStatus = stepVehicleNav(
+            state.nav,
+            0,
+            this.roadGraph,
+            Math.random,
+            this.staticPathChecker,
+            this.config.maxSpeed,
+          );
+          if (checkStatus === 'invalid') {
+            this.disposeVehicle(state);
+            continue;
+          }
+        }
+        this.applyKinematicPose(state.body, state.entityId, state.nav.position, state.nav.yaw);
+        continue;
+      }
+
+      if (state.nav.blocked) {
+        state.nav.speed = 0;
+      } else if (state.nav.speed < targetSpeed) {
+        state.nav.speed = Math.min(
+          targetSpeed,
+          Math.max(AI_VEHICLE_MIN_SPEED * 0.5, state.nav.speed + dt * 6),
+        );
+      } else {
+        state.nav.speed = Math.max(targetSpeed, state.nav.speed - dt * 10);
+      }
+
+      const status = stepVehicleNav(
+        state.nav,
+        dt,
+        this.roadGraph,
+        Math.random,
+        this.staticPathChecker,
+        this.config.maxSpeed,
+      );
       if (status === 'invalid') {
         this.disposeVehicle(state);
         continue;
       }
+
+      if (status === 'stopped') {
+        state.nav.speed = 0;
+      }
+
+      // Final static collider safety gate: never advance into a fixed building/wall
+      if (
+        (Math.abs(state.nav.position.x - prevX) > 1e-4 ||
+          Math.abs(state.nav.position.z - prevZ) > 1e-4) &&
+        this.isStaticPointBlocked(
+          state.nav.position.x,
+          state.nav.position.z,
+          state.nav.yaw,
+          'vehicle',
+          state.body,
+        )
+      ) {
+        state.nav.position.x = prevX;
+        state.nav.position.z = prevZ;
+        state.nav.yaw = prevYaw;
+        state.nav.speed = 0;
+        replanVehicleNav(
+          state.nav,
+          this.roadGraph,
+          Math.random,
+          this.staticPathChecker,
+          this.config.maxSpeed,
+        );
+      }
+
+      state.lastPosX = state.nav.position.x;
+      state.lastPosZ = state.nav.position.z;
+      state.lastYaw = state.nav.yaw;
 
       this.applyKinematicPose(state.body, state.entityId, state.nav.position, state.nav.yaw);
     }
@@ -561,11 +1066,124 @@ export class TrafficAI {
 
   private updatePedestrians(dt: number): void {
     for (const state of [...this.pedestrians.values()]) {
-      const status = stepPedestrianNav(state.nav, dt, this.roadGraph);
+      const prevX = state.lastPosX;
+      const prevZ = state.lastPosZ;
+      const prevYaw = state.lastYaw;
+
+      const fx = Math.sin(state.nav.yaw);
+      const fz = Math.cos(state.nav.yaw);
+      const lookAhead = Math.max(1.1, state.nav.speed * dt + 0.65);
+      const obstacleHit = this.castObstacleAhead(
+        state.nav.position.x,
+        state.nav.position.z,
+        fx,
+        fz,
+        lookAhead,
+        state.nav.yaw,
+        'pedestrian',
+        state.body,
+      );
+
+      let blockedAhead = false;
+      if (obstacleHit !== null && obstacleHit.toi * lookAhead <= 0.8) {
+        blockedAhead = true;
+      }
+
+      let status = 'active' as ReturnType<typeof stepPedestrianNav>;
+      if (blockedAhead && obstacleHit?.isFixed) {
+        const rerouted = replanPedestrianNav(
+          state.nav,
+          this.roadGraph,
+          Math.random,
+          this.staticPathChecker,
+        );
+        status = rerouted
+          ? stepPedestrianNav(
+              state.nav,
+              0,
+              this.roadGraph,
+              Math.random,
+              this.staticPathChecker,
+            )
+          : stepPedestrianNav(
+              state.nav,
+              0,
+              this.roadGraph,
+              Math.random,
+              this.staticPathChecker,
+            );
+      } else if (blockedAhead) {
+        // Yield briefly for player vehicle without stepping into it
+        status = stepPedestrianNav(
+          state.nav,
+          0,
+          this.roadGraph,
+          Math.random,
+          this.staticPathChecker,
+        );
+      } else {
+        status = stepPedestrianNav(
+          state.nav,
+          dt,
+          this.roadGraph,
+          Math.random,
+          this.staticPathChecker,
+        );
+      }
+
       if (status === 'invalid') {
         this.disposePedestrian(state);
         continue;
       }
+
+      if (
+        (Math.abs(state.nav.position.x - prevX) > 1e-4 ||
+          Math.abs(state.nav.position.z - prevZ) > 1e-4) &&
+        this.isStaticPointBlocked(
+          state.nav.position.x,
+          state.nav.position.z,
+          state.nav.yaw,
+          'pedestrian',
+          state.body,
+        )
+      ) {
+        state.nav.position.x = prevX;
+        state.nav.position.z = prevZ;
+        state.nav.yaw = prevYaw;
+        replanPedestrianNav(
+          state.nav,
+          this.roadGraph,
+          Math.random,
+          this.staticPathChecker,
+        );
+      }
+
+      const safeDt = dt > 1e-5 ? dt : 1 / 60;
+      const horizSpeed =
+        dt > 1e-5
+          ? Math.hypot(state.nav.position.x - prevX, state.nav.position.z - prevZ) / safeDt
+          : state.nav.speed;
+
+      let yawDiff = state.nav.yaw - prevYaw;
+      while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+      while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+      const yawRate = yawDiff / safeDt;
+
+      state.animator.update(dt, {
+        horizontalSpeedMs: horizSpeed,
+        verticalVelocityMs: 0,
+        isGrounded: true,
+        isSprinting: horizSpeed > 2.8,
+        isAiming: false,
+        localMoveX: 0,
+        localMoveZ: horizSpeed > 0.05 ? 1 : 0,
+        yawRateRadPerSec: yawRate,
+        enabled: true,
+      });
+
+      state.lastPosX = state.nav.position.x;
+      state.lastPosZ = state.nav.position.z;
+      state.lastYaw = state.nav.yaw;
 
       this.applyKinematicPose(state.body, state.entityId, state.nav.position, state.nav.yaw);
     }
@@ -618,6 +1236,9 @@ export class TrafficAI {
       return;
     }
     this.pedestrians.delete(state.entityId);
+    state.animator.dispose();
+    state.visual?.dispose();
+    state.visual = null;
     this.releaseActorResources(state.entityId, state.body, state.mesh);
   }
 

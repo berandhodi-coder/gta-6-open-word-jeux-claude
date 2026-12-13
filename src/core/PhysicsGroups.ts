@@ -127,6 +127,17 @@ export const COLLISION_GROUPS = {
       PhysicsGroup.AI_VEHICLE |
       PhysicsGroup.DYNAMIC_PROP,
   ),
+  AI_VEHICLE_OBSTACLE_CAST: packInteractionGroups(
+    PhysicsGroup.AI_VEHICLE,
+    PhysicsGroup.WORLD_STATIC |
+      PhysicsGroup.PLAYER |
+      PhysicsGroup.PLAYER_VEHICLE |
+      PhysicsGroup.DYNAMIC_PROP,
+  ),
+  PEDESTRIAN_OBSTACLE_CAST: packInteractionGroups(
+    PhysicsGroup.PEDESTRIAN,
+    PhysicsGroup.WORLD_STATIC | PhysicsGroup.PLAYER_VEHICLE,
+  ),
 } as const;
 
 /**
